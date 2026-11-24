@@ -1,0 +1,20 @@
+{
+  "name": "herdr-huddle",
+  "version": "0.0.1",
+  "description": "Huddle, A2UI for Herdr. The CLI and MCP server that connect your agents to the panel.",
+  "author": "Jota Furtado",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "herdr-huddle": "bin/herdr-huddle"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.9.0"
+  }
+}

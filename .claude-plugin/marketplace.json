@@ -1,0 +1,13 @@
+{
+  "name": "herdr-huddle",
+  "owner": {
+    "name": "Jota Furtado"
+  },
+  "plugins": [
+    {
+      "name": "herdr-huddle",
+      "source": "./",
+      "description": "Huddle, A2UI for Herdr."
+    }
+  ]
+}

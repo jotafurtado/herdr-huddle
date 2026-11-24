@@ -1,0 +1,17 @@
+{
+  "name": "herdr-huddle",
+  "version": "0.0.1",
+  "description": "Huddle, A2UI for Herdr. Your agents' questions, info cards and your comments in a native panel next to the terminal. Claude Code's AskUserQuestion lands there automatically.",
+  "author": {
+    "name": "Jota Furtado"
+  },
+  "license": "MIT",
+  "keywords": [
+    "herdr",
+    "huddle",
+    "a2ui",
+    "askuserquestion",
+    "generative-ui",
+    "agents"
+  ]
+}

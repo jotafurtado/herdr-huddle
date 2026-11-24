@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Huddle",
+  "overlay": {
+    "kind": "dialog",
+    "width": 460,
+    "height": 0.8
+  }
+}

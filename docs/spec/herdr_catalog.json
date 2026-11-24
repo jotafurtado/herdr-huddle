@@ -1,0 +1,403 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "herdr_catalog.json",
+  "protocolVersion": "1.0",
+  "title": "Herdr A2UI Catalog",
+  "description": "Display tables, charts, diagrams, code, steps, and metrics in the Herdr panel. Surfaces using this catalogId also support all basic catalog components and functions.",
+  "catalogId": "urn:herdr-huddle:catalog:herdr:v1",
+  "extends": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+  "instructions": "Prefer these components to building tables or flows out of Row and Column: they read better and cost fewer tokens. Put long data in the dataModel and bind it with {\"@path\"}.",
+  "components": {
+    "Table": {
+      "type": "object",
+      "description": "Data table.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/ComponentCommon"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Table"
+            },
+            "columns": {
+              "type": "array",
+              "description": "Table columns. Set key to the field name for object rows, or the index for array rows.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "align": {
+                    "type": "string",
+                    "enum": [
+                      "start",
+                      "center",
+                      "end"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "text",
+                      "number",
+                      "badge",
+                      "code"
+                    ]
+                  }
+                },
+                "required": [
+                  "label"
+                ]
+              }
+            },
+            "rows": {
+              "$ref": "common_types.json#/$defs/DynamicValue",
+              "description": "Rows as an array of objects or arrays, or a {\"@path\"} binding to an array in the dataModel."
+            },
+            "tones": {
+              "type": "object",
+              "description": "For badge columns, map cell values to tones (neutral, accent, done, working, blocked, idle).",
+              "additionalProperties": {
+                "type": "string",
+                "enum": [
+                  "neutral",
+                  "accent",
+                  "done",
+                  "working",
+                  "blocked",
+                  "idle"
+                ]
+              }
+            },
+            "caption": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "Short caption below the table."
+            },
+            "weight": {
+              "$ref": "basic_catalog.json#/$defs/Weight"
+            }
+          },
+          "required": [
+            "component",
+            "columns",
+            "rows"
+          ]
+        }
+      ]
+    },
+    "Chart": {
+      "type": "object",
+      "description": "Bar, line, or doughnut chart.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/ComponentCommon"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Chart"
+            },
+            "variant": {
+              "type": "string",
+              "enum": [
+                "bar",
+                "line",
+                "pie"
+              ],
+              "description": "Use bar for horizontal bars, line for lines, or pie for a doughnut chart with a legend."
+            },
+            "data": {
+              "$ref": "common_types.json#/$defs/DynamicValue",
+              "description": "Shorthand for a single series as an array of {label, value} objects."
+            },
+            "labels": {
+              "$ref": "common_types.json#/$defs/DynamicValue",
+              "description": "Axis labels for bar and line charts or slice labels for pie charts."
+            },
+            "series": {
+              "$ref": "common_types.json#/$defs/DynamicValue",
+              "description": "Series as an array of {name, values: [numbers]} objects, with values aligned to labels."
+            },
+            "unit": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "Unit displayed with values, such as ms or %."
+            },
+            "height": {
+              "type": "number",
+              "description": "Line chart height in pixels. Defaults to 160."
+            },
+            "weight": {
+              "$ref": "basic_catalog.json#/$defs/Weight"
+            }
+          },
+          "required": [
+            "component"
+          ]
+        }
+      ]
+    },
+    "Diagram": {
+      "type": "object",
+      "description": "Flow or sequence diagram.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/ComponentCommon"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Diagram"
+            },
+            "variant": {
+              "type": "string",
+              "enum": [
+                "flow",
+                "sequence"
+              ],
+              "description": "Use flow for top-to-bottom layers or sequence for participants in columns with ordered messages."
+            },
+            "nodes": {
+              "type": "array",
+              "description": "Nodes in a flow diagram.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "start",
+                      "step",
+                      "decision",
+                      "end"
+                    ]
+                  },
+                  "tone": {
+                    "type": "string",
+                    "enum": [
+                      "neutral",
+                      "accent",
+                      "done",
+                      "working",
+                      "blocked",
+                      "idle"
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "label"
+                ]
+              }
+            },
+            "edges": {
+              "type": "array",
+              "description": "Edges in a flow diagram.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to"
+                ]
+              }
+            },
+            "participants": {
+              "type": "array",
+              "description": "Sequence diagram participants, ordered from left to right.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "label"
+                ]
+              }
+            },
+            "messages": {
+              "type": "array",
+              "description": "Sequence diagram messages in order. Set dashed for replies.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "dashed": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to",
+                  "label"
+                ]
+              }
+            },
+            "weight": {
+              "$ref": "basic_catalog.json#/$defs/Weight"
+            }
+          },
+          "required": [
+            "component"
+          ]
+        }
+      ]
+    },
+    "Code": {
+      "type": "object",
+      "description": "Code block with syntax highlighting.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/ComponentCommon"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Code"
+            },
+            "code": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "Source code."
+            },
+            "language": {
+              "type": "string",
+              "description": "Syntax highlighting language, such as ts, php, json, or bash."
+            },
+            "title": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "Filename or short title."
+            },
+            "weight": {
+              "$ref": "basic_catalog.json#/$defs/Weight"
+            }
+          },
+          "required": [
+            "component",
+            "code"
+          ]
+        }
+      ]
+    },
+    "Steps": {
+      "type": "object",
+      "description": "Workflow steps and their statuses.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/ComponentCommon"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Steps"
+            },
+            "steps": {
+              "$ref": "common_types.json#/$defs/DynamicValue",
+              "description": "Array of {label, status, detail?} objects. Use done, active, pending, or failed for status."
+            },
+            "weight": {
+              "$ref": "basic_catalog.json#/$defs/Weight"
+            }
+          },
+          "required": [
+            "component",
+            "steps"
+          ]
+        }
+      ]
+    },
+    "Metric": {
+      "type": "object",
+      "description": "A highlighted number.",
+      "allOf": [
+        {
+          "$ref": "common_types.json#/$defs/ComponentCommon"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "component": {
+              "const": "Metric"
+            },
+            "label": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "What the metric measures."
+            },
+            "value": {
+              "$ref": "common_types.json#/$defs/DynamicValue",
+              "description": "Metric value."
+            },
+            "unit": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "Unit."
+            },
+            "delta": {
+              "$ref": "common_types.json#/$defs/DynamicString",
+              "description": "Change, such as +12% or -3 s."
+            },
+            "tone": {
+              "type": "string",
+              "enum": [
+                "neutral",
+                "accent",
+                "done",
+                "working",
+                "blocked",
+                "idle"
+              ]
+            },
+            "weight": {
+              "$ref": "basic_catalog.json#/$defs/Weight"
+            }
+          },
+          "required": [
+            "component",
+            "label",
+            "value"
+          ]
+        }
+      ]
+    }
+  }
+}
