@@ -64,7 +64,11 @@ export interface DateTimeControl {
   kind: "datetime"; mode: "date" | "time" | "datetime"; state: InputState; calendar: CalendarStateHandle | null; states: Releasable[];
   focused: boolean; open: boolean; lastWritten: string | null; component: Component; ctx: EvalContext;
 }
-export type ControlRecord = TextControl | SliderControl | FilterControl | DateTimeControl;
+/** The comment box under a ChoicePicker. Its text goes back with the action, not into the data model. */
+export interface CommentControl {
+  kind: "comment"; state: TextareaState; states: Releasable[]; focused: boolean; component?: Component; ctx?: EvalContext;
+}
+export type ControlRecord = TextControl | SliderControl | FilterControl | DateTimeControl | CommentControl;
 
 /** A panel surface with its CLI envelope, model and interaction state. */
 export interface Entry {
@@ -160,7 +164,11 @@ export interface FunctionCall { "@call": string; args?: JsonObject }
 /** The renderer-to-agent message for a user action. */
 export interface ActionMessage {
   version: "1.0";
-  action: { name: string; surfaceId: string; sourceComponentId: string; timestamp: string; context: JsonObject; userMessage?: string };
+  action: {
+    name: string; surfaceId: string; sourceComponentId: string; timestamp: string; context: JsonObject; userMessage?: string;
+    /** Renderer metadata. Huddle sends the pickers' comments in extensions.herdr_comments. */
+    metadata?: { extensions: JsonObject };
+  };
 }
 
 /** An incoming callRendererFunction with the dataModel at the time it arrived. */

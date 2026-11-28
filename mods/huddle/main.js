@@ -14,7 +14,7 @@ import { v_flex, h_flex } from "gpui-base";
 import * as fs from "fs/promises";
 import { theme, props, appHome, readTextFile, writeTextFile, watchFolder, checking, notify, agents, panes, terminals, focused, run, layout, shared, hc, openOverlay, closeOverlay } from "herdr";
 import { Surface, buildAction, callFunction, evaluate, failedChecks, safeUrl, RENDERER_FUNCTIONS } from "./model.js";
-import { Controls, prepare, renderSurface, invalidInputs, button, icon } from "./render.js";
+import { Controls, prepare, renderSurface, invalidInputs, commentsOf, button, icon } from "./render.js";
 import { EXAMPLES } from "./examples/index.js";
 
 /** @typedef {import("./types").Entry} Entry */
@@ -679,10 +679,13 @@ export default class HuddlePanel extends View {
     }
     if (!action.event || typeof action.event.name !== "string") return;
     if ((c.variant ?? "default") === "primary") {
-      const invalid = invalidInputs(entry);
+      const invalid = invalidInputs(entry, this.host.controls);
       if (invalid.length) { entry.showAllErrors = true; cx.notify(); return; }
     }
-    this.send(entry, buildAction(entry.surface, c.id, action.event, ctx), cx);
+    const message = buildAction(entry.surface, c.id, action.event, ctx);
+    const comments = commentsOf(entry, this.host.controls);
+    if (Object.keys(comments).length) message.action.metadata = { extensions: { herdr_comments: comments } };
+    this.send(entry, message, cx);
   }
 
   /**
@@ -770,6 +773,7 @@ export default class HuddlePanel extends View {
   /** @param {Entry} entry @param {ActionMessage} message @param {Cx} cx */
   send(entry, message, cx) {
     if (entry.kind === "comment") return this.sendComment(entry, message, cx);
+    if (entry.kind === "info" && message.action.name === "herdr.dismiss") return this.closeInfo(entry, cx);
     const closesCard = entry.kind !== "info" || message.action.name === "herdr.dismiss";
     if (closesCard) {
       entry.status = "sent";
@@ -788,6 +792,23 @@ export default class HuddlePanel extends View {
         if (closesCard) entry.status = "pending";
         entry.errors.push("Could not save the response: " + describe(error));
       }
+      cx.notify();
+    });
+  }
+
+  /**
+   * Close an info card at once. Nobody waits for it, so there is no confirmation to show
+   * and no reply to write: hide it now and remove its inbox file.
+   * @param {Entry} entry @param {Cx} cx
+   */
+  closeInfo(entry, cx) {
+    entry.status = "sent";
+    entry.sentAs = "herdr.dismiss";
+    entry.sentAt = 0; // Past CLOSE_AFTER_MS, so visible() drops it on this render.
+    cx.notify();
+    if (entry.example) return;
+    cx.spawn(async (cx) => {
+      await fs.unlink(this.base + "/" + entry.terminal + "/inbox/" + safe(entry.surfaceId) + ".json").catch(() => {});
       cx.notify();
     });
   }

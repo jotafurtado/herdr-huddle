@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- A comment box under every ChoicePicker of a question card, always open: the person can add details to the chosen option or write another answer. Comments come back as `comments` in the answer (and in `action.metadata.extensions.herdr_comments`), keyed by picker id, without touching the data model. `"@metadata": {"extensions": {"herdr_comment": false}}` turns it off.
+- AskUserQuestion: numbered questions when there are several; comments go after the chosen options (`A, B. Comment: ...`) and replace the separate Other Answer field in forms. In a quick question, text typed before clicking an option becomes a comment on it.
+- Code: the header is a flat row above the code block, without the extra border and background around it.
+- Info cards close at once on the `x`, without the 1.6 s dimmed pause, and the mod deletes their inbox file.
+- Skill: agents number every question (Q1, Q2...), continuing across the cards of one interview.
+
 ## 0.0.1 (2026-11-23)
 
 First public release.

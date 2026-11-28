@@ -7,7 +7,7 @@ const home = mkdtempSync(join(tmpdir(), "huddle-test-"));
 process.env.HERDR_APP_HOME = home;
 mkdirSync(join(home, "data", "huddle"), { recursive: true });
 writeFileSync(join(home, "data", "huddle", "config.json"), JSON.stringify({ open: "none" }));
-const { render, wait, close, pendingCount } = await import("../src/bridge.ts");
+const { render, wait, close, pendingCount, commentsFrom } = await import("../src/bridge.ts");
 const { normalize, validateSurface, HERDR_CATALOG_ID } = await import("../src/validate.ts");
 const { panelReady } = await import("../src/herdr.ts");
 
@@ -84,6 +84,14 @@ describe("bridge", () => {
     const env = JSON.parse(readFileSync(join(inbox, "f.json"), "utf8")) as { messages: Record<string, unknown>[] };
     expect(env.messages.some((m) => "agentFunctionResponse" in m)).toBe(true);
     await close(T, "f");
+  });
+});
+
+describe("picker comments", () => {
+  test("come from the action metadata, trimmed, without empty ones", () => {
+    const action = { name: "ok", surfaceId: "s", sourceComponentId: "b", timestamp: "x", context: {}, metadata: { extensions: { herdr_comments: { q1: " more details ", q2: "  ", q3: 7 } } } };
+    expect(commentsFrom(action)).toEqual({ q1: "more details" });
+    expect(commentsFrom({ ...action, metadata: undefined })).toEqual({});
   });
 });
 

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { type TabVisit, ensurePanel, followShownTab, inboxDir, outboxDir, releasePanel, panelAlive, terminalDir, readConfig, usesLayout } from "./herdr.ts";
 import { surfaceIdOf, validateSurface, ValidationError, SURFACE_ID } from "./validate.ts";
-import { type A2uiMessage, type Envelope, type Reply, type WaitResult, type RendererFunctionResponseMessage, isObject, type JsonValue } from "./types.ts";
+import { type A2uiMessage, type ActionMessage, type Envelope, type JsonObject, type Reply, type WaitResult, type RendererFunctionResponseMessage, isObject, type JsonValue } from "./types.ts";
 
 /** Keep some headroom below the mod's 1 MiB file limit. */
 const MAX_ENVELOPE_BYTES = 900 * 1024;
@@ -278,7 +278,16 @@ async function finish(terminal: string, surfaceId: string, reply: Reply): Promis
   await releasePanel(terminal, openCount(terminal));
   if (action.name === "herdr.dismiss") return { status: "dismissed", surfaceId, reason: "dismiss" };
   if (action.name === "herdr.answerInTerminal") return { status: "dismissed", surfaceId, reason: "answerInTerminal" };
-  return { status: "answered", surfaceId, action, dataModel: reply.dataModel };
+  const comments = commentsFrom(action);
+  return { status: "answered", surfaceId, action, dataModel: reply.dataModel, ...(Object.keys(comments).length ? { comments } : {}) };
+}
+
+/** The comments typed under the pickers, keyed by picker id, from the action's metadata. */
+export function commentsFrom(action: ActionMessage["action"]): Record<string, string> {
+  const raw = action.metadata?.extensions?.herdr_comments;
+  const out: Record<string, string> = {};
+  if (isObject(raw ?? null)) for (const [id, text] of Object.entries(raw as JsonObject)) if (typeof text === "string" && text.trim()) out[id] = text.trim();
+  return out;
 }
 
 function waitForChange(dir: string, ms: number, signal?: AbortSignal): Promise<void> {

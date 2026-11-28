@@ -22,7 +22,7 @@ const MESSAGES_SCHEMA = {
 const TOOLS = [
   {
     name: "huddle_ask",
-    description: "Show an A2UI surface beside the agent in Herdr and wait for the user to click a Button with an action.event. Returns {status: answered, action: {name, context}, dataModel}. If it returns pending, call huddle_wait with the surfaceId.",
+    description: "Show an A2UI surface beside the agent in Herdr and wait for the user to click a Button with an action.event. Returns {status: answered, action: {name, context}, dataModel, comments?}; comments maps a ChoicePicker id to the comment the user typed under it. If it returns pending, call huddle_wait with the surfaceId.",
     inputSchema: { type: "object", properties: { surface: MESSAGES_SCHEMA, title: { type: "string", description: "Short title displayed at the top of the card." }, timeoutSeconds: { type: "number", description: "Seconds to wait before returning pending. Defaults to 50." } }, required: ["surface"] },
   },
   {

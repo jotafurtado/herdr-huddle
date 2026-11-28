@@ -140,7 +140,7 @@ Every component has an `id` and a `component`. One of them must have `id: "root"
 | Button | child (a Text), variant: default, primary or borderless, action |
 | TextField | label, value, placeholder, variant: shortText, longText, number or obscured |
 | CheckBox | label, value (boolean) |
-| ChoicePicker | options [{label, value}], value (a list of strings), variant: mutuallyExclusive or multipleSelection, displayStyle: checkbox or chips, filterable |
+| ChoicePicker | options [{label, value}], value (a list of strings), variant: mutuallyExclusive or multipleSelection, displayStyle: checkbox or chips, filterable. The panel adds a comment box under it (see Good Practice) |
 | Slider | label, min, max, steps, value |
 | DateTimeInput | label, value (ISO 8601), enableDate, enableTime |
 | Tabs | tabs [{title, child}] |
@@ -162,6 +162,7 @@ Every component has an `id` and a `component`. One of them must have `id: "root"
 - One short question per card. Titles in Title Case: "Confirm Deploy", "Pick a Database".
 - Button labels name the action: "Run Migration", not "OK".
 - Say in one sentence what each choice will do.
-- When the answer may fall outside the options, add an "Other Answer" TextField.
+- Number every question: "Q1 - Database", "Q2 - Deploy Window", in the question text or the picker label. In an interview that spans several cards, keep counting from the previous card (Q10, Q11...), so the person can refer to any question by number.
+- The panel puts a comment box under every ChoicePicker on a question card. The person can pick an option and add details, or skip the options and write another answer. A picker with a comment counts as answered, so its `required` check does not block the send. Comments come back in the answer as `comments`, keyed by the picker's id: `{"status": "answered", "action": {...}, "dataModel": {...}, "comments": {"q3": "only on weekdays"}}` (also in `action.metadata.extensions.herdr_comments`). Read them with the picker's value. Do not add an "Other" option, a free-text field per question or a general notes field for this. For a closed list where comments make no sense, turn the box off with `"@metadata": {"extensions": {"herdr_comment": false}}`.
 - To update an open card (progress, next step), send `updateDataModel` or `updateComponents` with the same surfaceId through `herdr-huddle render`.
 - After the answer, the card goes away on its own. `herdr-huddle close <id>` removes a card you no longer need.

@@ -472,7 +472,7 @@ export const form = {
           {
             "id": "q0-text",
             "component": "Text",
-            "text": "Which steps should run during deployment?"
+            "text": "1. Which steps should run during deployment?"
           },
           {
             "id": "q0-choice",
@@ -499,10 +499,6 @@ export const form = {
             "@checks": [
               {
                 "condition": {
-                  "@call": "or",
-                  "args": {
-                    "values": [
-                      {
                         "@call": "required",
                         "args": {
                           "value": {
@@ -510,30 +506,9 @@ export const form = {
                           }
                         }
                       },
-                      {
-                        "@call": "required",
-                        "args": {
-                          "value": {
-                            "@path": "/answers/0/other"
-                          }
-                        }
-                      }
-                    ]
-                  }
-                },
-                "message": "Choose an option or enter another answer."
+                "message": "Choose an option or write a comment."
               }
             ]
-          },
-          {
-            "id": "q0-other",
-            "component": "TextField",
-            "label": "Other Answer",
-            "placeholder": "Optional: write it in your own words",
-            "variant": "longText",
-            "value": {
-              "@path": "/answers/0/other"
-            }
           },
           {
             "id": "q0",
@@ -541,8 +516,7 @@ export const form = {
             "children": [
               "q0-header",
               "q0-text",
-              "q0-choice",
-              "q0-other"
+              "q0-choice"
             ]
           },
           {
@@ -554,7 +528,7 @@ export const form = {
           {
             "id": "q1-text",
             "component": "Text",
-            "text": "Which environment should I deploy to?"
+            "text": "2. Which environment should I deploy to?"
           },
           {
             "id": "q1-choice",
@@ -577,10 +551,6 @@ export const form = {
             "@checks": [
               {
                 "condition": {
-                  "@call": "or",
-                  "args": {
-                    "values": [
-                      {
                         "@call": "required",
                         "args": {
                           "value": {
@@ -588,30 +558,9 @@ export const form = {
                           }
                         }
                       },
-                      {
-                        "@call": "required",
-                        "args": {
-                          "value": {
-                            "@path": "/answers/1/other"
-                          }
-                        }
-                      }
-                    ]
-                  }
-                },
-                "message": "Choose an option or enter another answer."
+                "message": "Choose an option or write a comment."
               }
             ]
-          },
-          {
-            "id": "q1-other",
-            "component": "TextField",
-            "label": "Other Answer",
-            "placeholder": "Optional: write it in your own words",
-            "variant": "longText",
-            "value": {
-              "@path": "/answers/1/other"
-            }
           },
           {
             "id": "q1",
@@ -619,8 +568,7 @@ export const form = {
             "children": [
               "q1-header",
               "q1-text",
-              "q1-choice",
-              "q1-other"
+              "q1-choice"
             ]
           },
           {
@@ -670,12 +618,10 @@ export const form = {
         "dataModel": {
           "answers": [
             {
-              "selected": /** @type {string[]} */ ([]),
-              "other": ""
+              "selected": /** @type {string[]} */ ([])
             },
             {
-              "selected": /** @type {string[]} */ ([]),
-              "other": ""
+              "selected": /** @type {string[]} */ ([])
             }
           ]
         }

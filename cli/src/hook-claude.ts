@@ -57,7 +57,7 @@ export async function runClaudeHook(stdin: string): Promise<void> {
     return;
   }
   if (result.status !== "answered") return;
-  const answers = answersFrom(questions, result.action.name, result.action.context, result.dataModel);
+  const answers = answersFrom(questions, result.action.name, result.action.context, result.dataModel, result.comments);
   // Leave partial answers to the native prompt so Claude Code can ask for missing answers.
   if (questions.some((q) => !answers[q.question])) return;
   output({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", permissionDecisionReason: "Answered in Huddle.", updatedInput: { ...toolInput, answers } } });

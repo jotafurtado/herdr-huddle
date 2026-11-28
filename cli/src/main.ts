@@ -26,7 +26,7 @@ const HELP = "herdr-huddle " + VERSION + ": questions, info cards and comments i
 "  herdr-huddle hook claude                                Run the AskUserQuestion PreToolUse hook\n\n" +
 "Input: shorthand JSON {title?, components, dataModel?}, an A2UI v1.0 message,\n" +
 "an array of messages, or JSONL. Omit the file to read from stdin. Output is JSON.\n" +
-"Response: {status: answered, action: {name, context}, dataModel} | shown | rendered | pending | dismissed | closed |\n" +
+"Response: {status: answered, action: {name, context}, dataModel, comments?} | shown | rendered | pending | dismissed | closed |\n" +
 "call | functionResult | disabled | invalid (exit 2) | error (exit 3: outside Herdr, or a stale terminal).\n";
 
 function flag(args: string[], name: string): string | null {

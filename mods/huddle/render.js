@@ -127,8 +127,52 @@ function readValue(entry, c, prop, ctx) {
   return evaluate(c[prop], ctx);
 }
 
+/**
+ * A ChoicePicker on a question card has a comment box under its options, always open, unless the agent
+ * turns it off with "@metadata": {"extensions": {"herdr_comment": false}}. The comment adds details to the
+ * chosen option or stands in for an answer outside them. It never enters the data model: it goes back
+ * with the action in metadata.extensions.herdr_comments, keyed by the picker's id.
+ * @param {Entry} entry @param {Component} c @returns {boolean}
+ */
+function hasComment(entry, c) {
+  if (c.component !== "ChoicePicker" || entry.kind === "info" || entry.kind === "comment") return false;
+  const meta = c["@metadata"];
+  const ext = meta && typeof meta === "object" && !Array.isArray(meta) ? meta.extensions : null;
+  return !(ext && typeof ext === "object" && !Array.isArray(ext) && ext.herdr_comment === false);
+}
+
+/** @param {string} key */
+const commentKey = (key) => key + "#comment";
+
+/**
+ * The trimmed comment typed under a picker, or "".
+ * @param {Controls} controls @param {string} key @returns {string}
+ */
+const commentAt = (controls, key) => controls.of(commentKey(key), "comment")?.state.value().trim() ?? "";
+
+/**
+ * A picker with a comment counts as answered: the comment can be the answer.
+ * @param {Entry} entry @param {Controls} controls @param {Component} c @param {EvalContext} ctx @param {string} key @returns {string[]}
+ */
+function checksFor(entry, controls, c, ctx, key) {
+  if (hasComment(entry, c) && commentAt(controls, key)) return [];
+  return failedChecks(c, ctx);
+}
+
+/** @param {Entry} entry @param {Component} c @param {string} key @param {Host} host */
+function prepareComment(entry, c, key, host) {
+  if (host.controls.of(key, "comment")) return;
+  const state = TextareaState.new({ placeholder: "Comment or another answer (optional)", rows: 1 });
+  state.set_auto_grow(1, 6);
+  const record = host.controls.set(key, /** @type {import("./types").CommentControl} */ ({ kind: "comment", state, states: [state], focused: false }));
+  state.on("change", (_e, cx) => cx.notify());
+  state.on("focus", (_e, cx) => { record.focused = true; cx.notify(); });
+  state.on("blur", (_e, cx) => { record.focused = false; cx.notify(); });
+}
+
 /** @param {Entry} entry @param {Component} c @param {string} key @param {EvalContext} ctx @param {Host} host */
 function prepareControl(entry, c, key, ctx, host) {
+  if (hasComment(entry, c)) prepareComment(entry, c, commentKey(key), host);
   const controls = host.controls;
   const existing = controls.get(key);
   // An updateComponents message can change the binding under the same ID. Callbacks read it here.
@@ -223,13 +267,11 @@ function prepareControl(entry, c, key, ctx, host) {
 }
 
 /**
- * Collect validation errors across the surface so they can block submission.
- * @param {Entry} entry @returns {{ key: string; failed: string[] }[]}
+ * Visit every component reachable from root once per template base.
+ * @param {Entry} entry @param {(c: Component, ctx: EvalContext, key: string, base: string) => void} visit
  */
-export function invalidInputs(entry) {
+function walkSurface(entry, visit) {
   const { surface } = entry;
-  /** @type {{ key: string; failed: string[] }[]} */
-  const out = [];
   const seen = new Set();
   /** @param {string} id @param {string} base @param {number} index @param {number} depth */
   const walk = (id, base, index, depth) => {
@@ -238,13 +280,39 @@ export function invalidInputs(entry) {
     if (!c || seen.has(id + "@" + base)) return;
     seen.add(id + "@" + base);
     const ctx = { surface, base, index };
-    if (INPUTS.has(c.component)) {
-      const failed = failedChecks(c, ctx);
-      if (failed.length) out.push({ key: keyOf(entry.key, id, base), failed });
-    }
+    visit(c, ctx, keyOf(entry.key, id, base), base);
     for (const child of childrenOf(c, ctx)) walk(child.id, child.base, child.index, depth + 1);
   };
   walk("root", "/", 0, 0);
+}
+
+/**
+ * Collect validation errors across the surface so they can block submission.
+ * @param {Entry} entry @param {Controls} controls @returns {{ key: string; failed: string[] }[]}
+ */
+export function invalidInputs(entry, controls) {
+  /** @type {{ key: string; failed: string[] }[]} */
+  const out = [];
+  walkSurface(entry, (c, ctx, key) => {
+    if (!INPUTS.has(c.component)) return;
+    const failed = checksFor(entry, controls, c, ctx, key);
+    if (failed.length) out.push({ key, failed });
+  });
+  return out;
+}
+
+/**
+ * The comments typed under the pickers, keyed by picker id (with "@<base>" inside a template).
+ * @param {Entry} entry @param {Controls} controls @returns {Record<string, string>}
+ */
+export function commentsOf(entry, controls) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  walkSurface(entry, (c, _ctx, key, base) => {
+    if (!hasComment(entry, c)) return;
+    const text = commentAt(controls, key);
+    if (text) out[base === "/" ? c.id : c.id + "@" + base] = text;
+  });
   return out;
 }
 
@@ -281,7 +349,7 @@ function renderNode(entry, host, id, base, index, depth, flags) {
   /** @param {string[]} failed */
   const errors = (failed) => v_flex().gap(2).children(failed.map((m) => h_flex().gap(4).items_center().text_size(11.5).text_color(t.ansi1 ?? t.blocked)
     .child(svg(icon("error")).size(12).flex_none()).child(div().child(m))));
-  const shownErrors = () => (entry.touched.has(key) || entry.showAllErrors ? failedChecks(c, ctx) : []);
+  const shownErrors = () => (entry.touched.has(key) || entry.showAllErrors ? checksFor(entry, host.controls, c, ctx, key) : []);
 
   switch (c.component) {
     case "Text": {
@@ -423,6 +491,7 @@ function renderChoice(entry, host, c, ctx, key, flags, label, errors, failed) {
   const query = (filter?.query ?? "").trim().toLowerCase();
   const options = /** @type {{ value?: JsonValue; label?: JsonValue }[]} */ (Array.isArray(c.options) ? c.options : []).map((o) => ({ value: String(o.value), label: evalString(o.label, ctx) }))
     .filter((o) => !query || o.label.toLowerCase().includes(query));
+  const comment = hasComment(entry, c) ? host.controls.of(commentKey(key), "comment") : undefined;
   /** @param {string} value @returns {ClickHandler} */
   const toggle = (value) => (_e, cx) => {
     if (flags.disabled) return;
@@ -447,11 +516,19 @@ function renderChoice(entry, host, c, ctx, key, flags, label, errors, failed) {
         .child(checkMark(t, on, !multi))
         .child(optionLabel(t, o.label));
     }));
+  const typed = comment?.state.value().trim() ?? "";
+  // An answered card keeps the comment as text, and drops an empty box.
+  const commentBox = !comment ? null
+    : flags.disabled ? (typed ? h_flex().gap(6).items_start().text_size(12.5).text_color(t.foreground)
+      .child(svg(icon("_message")).size(13).flex_none().mt(2).text_color(t.muted)).child(div().flex_1().min_w(0).child(typed)) : null)
+    : Textarea.new(comment.state).w_full().px(10).py(6).rounded(8).border_1().border_color(comment.focused ? t.accent : t.input)
+      .bg(t.background).text_size(12.8).text_color(t.foreground);
   return v_flex().gap(6).w_full().when(flags.disabled, (el) => el.opacity(0.7))
     .when(Boolean(caption), (el) => el.child(label(caption)))
     .when(Boolean(filter), (el) => el.child(Input.new(filter.state).h(30).px(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground)))
     .child(list)
     .when(options.length === 0, (el) => el.child(div().text_size(12).text_color(t.dim).child("No options.")))
+    .when(Boolean(commentBox), (el) => el.child(/** @type {El} */ (commentBox)))
     .when(failed.length > 0, (el) => el.child(errors(failed)));
 }
 

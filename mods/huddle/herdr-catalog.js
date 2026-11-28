@@ -358,10 +358,11 @@ function renderCode(c, ctx, t, id) {
       cx.spawn(async (cx) => { await cx.sleep(1700); cx.notify(); });
     })
     .child(svg(icon(copied ? "check" : "_copy")).size(12)).child(copied ? "Copied" : "Copy");
-  return v_flex().w_full().rounded(8).border_1().border_color(t.border).overflow_hidden()
-    .child(h_flex().pl(10).pr(4).py(3).gap(8).items_center().border_b_1().border_color(t.border).bg(t.surface).text_size(11.5).text_color(t.muted)
-      .child(div().flex_1().min_w(0).overflow_hidden().child(title || language)).child(copy))
-    .child(div().px(10).py(4).child(TextView.markdown(id, fence).selectable(true)));
+  // The markdown code block already draws its own box and language label, so the header stays flat.
+  return v_flex().w_full().gap(2)
+    .child(h_flex().gap(8).items_center().text_size(11.5).text_color(t.muted)
+      .child(div().flex_1().min_w(0).truncate().child(title)).child(copy))
+    .child(TextView.markdown(id, fence).selectable(true));
 }
 
 /** @param {Component} c @param {EvalContext} ctx @param {Theme} t @returns {El} */

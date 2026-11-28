@@ -20,6 +20,8 @@ export interface ActionMessage {
     timestamp: string;
     context: JsonObject;
     userMessage?: string;
+    /** Renderer metadata. Huddle sends the pickers' comments in extensions.herdr_comments. */
+    metadata?: { extensions?: JsonObject };
   };
 }
 
@@ -61,7 +63,7 @@ export interface Reply {
 }
 
 export type WaitResult =
-  | { status: "answered"; surfaceId: string; action: ActionMessage["action"]; dataModel: JsonValue }
+  | { status: "answered"; surfaceId: string; action: ActionMessage["action"]; dataModel: JsonValue; comments?: Record<string, string> }
   | { status: "dismissed"; surfaceId: string; reason: "dismiss" | "answerInTerminal" }
   | { status: "pending"; surfaceId: string; hint: string }
   | { status: "call"; surfaceId: string; functionCallId: string; call: { name: string; args: JsonObject }; dataModel: JsonValue; hint: string }
