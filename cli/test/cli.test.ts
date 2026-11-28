@@ -509,3 +509,93 @@ describe("history and gc commands", () => {
     expect(existsSync(mine)).toBe(true);
   });
 });
+
+describe("cards made by a hook", () => {
+  const terminal = "t-live-hookcard";
+  const surfaceId = "perm-hooked";
+  const dir = join(home, "data", "huddle", "terminals", terminal);
+  const refusal = "belongs to a Claude Code hook";
+
+  /** A permission card as the hook writes it, with the user's click already in the outbox. */
+  function plantCard(): { envelope: string; outbox: Record<string, string> } {
+    mkdirSync(join(dir, "inbox"), { recursive: true });
+    mkdirSync(join(dir, "outbox"), { recursive: true });
+    const createdAt = Date.now();
+    const message = { version: "1.0", createSurface: { surfaceId, catalogId: "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json", components: [{ id: "root", component: "Text", text: "Allow Bash?" }] } };
+    writeFileSync(join(dir, "inbox", surfaceId + ".json"), JSON.stringify({ protocol: "herdr-huddle/1", surfaceId, terminal, title: "Allow Bash?", agent: "Claude Code", source: "hook", kind: "ask", createdAt, updatedAt: createdAt, messages: [message] }));
+    writeFileSync(join(dir, "outbox", surfaceId + "." + createdAt + ".json"), JSON.stringify({ surfaceId, createdAt, message: { version: "1.0", action: { name: "allow", surfaceId, sourceComponentId: "b", timestamp: "x", context: {} } } }));
+    return snapshot();
+  }
+  function snapshot(): { envelope: string; outbox: Record<string, string> } {
+    const outbox: Record<string, string> = {};
+    for (const f of readdirSync(join(dir, "outbox")).sort()) outbox[f] = readFileSync(join(dir, "outbox", f), "utf8");
+    return { envelope: readFileSync(join(dir, "inbox", surfaceId + ".json"), "utf8"), outbox };
+  }
+  const message = (body: Record<string, unknown>): string => JSON.stringify({ version: "1.0", ...body });
+  const swapText = message({ updateComponents: { surfaceId, components: [{ id: "root", component: "Text", text: "Allow ls?" }] } });
+
+  test("render, wait, detach, close and respond refuse, and the card and the outbox stay as they were", async () => {
+    const before = plantCard();
+    const runs: { args: string[]; stdin?: string }[] = [
+      { args: ["render"], stdin: swapText },
+      { args: ["render"], stdin: message({ updateDataModel: { surfaceId, path: "/n", value: 1 } }) },
+      { args: ["render"], stdin: message({ createSurface: { surfaceId, catalogId: "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json", components: [{ id: "root", component: "Text", text: "Allow ls?" }] } }) },
+      { args: ["render"], stdin: message({ deleteSurface: { surfaceId } }) },
+      { args: ["ask"], stdin: message({ createSurface: { surfaceId, catalogId: "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json", components: [{ id: "root", component: "Text", text: "Allow ls?" }] } }) },
+      { args: ["show"], stdin: swapText },
+      { args: ["respond", surfaceId, "c1", "1"] },
+      { args: ["wait", surfaceId, "--timeout", "1"] },
+      { args: ["wait", surfaceId, "--timeout", "1", "--keep"] },
+      { args: ["detach", surfaceId] },
+      { args: ["close", surfaceId] },
+    ];
+    for (const run of runs) {
+      const result = await cli(run.args, terminal, PATH, run.stdin ?? "");
+      expect(result.code).toBe(2);
+      const parsed = json(result.out);
+      expect(parsed.status).toBe("invalid");
+      expect(JSON.stringify(parsed.problems)).toContain(refusal);
+    }
+    expect(snapshot()).toEqual(before);
+    // The card still shows in the list.
+    const listed = json(`{"all":${(await cli(["list"], terminal, PATH)).out}}`).all as { surfaceId: string }[];
+    expect(listed.map((s) => s.surfaceId)).toContain(surfaceId);
+    expect(snapshot()).toEqual(before);
+  });
+
+  test("no flag or environment variable hands the hook's ownership to a command", async () => {
+    const before = plantCard();
+    for (const extra of [["--owner", "hook"], ["--source", "hook"]]) {
+      await cli(["close", surfaceId, ...extra], terminal, PATH);
+      await cli(["wait", surfaceId, "--timeout", "1", ...extra], terminal, PATH);
+    }
+    const proc = Bun.spawn([process.execPath, main, "close", surfaceId], { env: { HERDR_APP_HOME: home, PATH, HOME: home, HC_TERMINAL_ID: terminal, HUDDLE_OWNER: "hook", HUDDLE_SOURCE: "hook", HUDDLE_HOOK: "1" }, stdout: "pipe", stderr: "pipe" });
+    expect(json(await new Response(proc.stdout).text()).status).toBe("invalid");
+    expect(snapshot()).toEqual(before);
+  });
+
+  test("the MCP tools refuse the same way and leave the card and the outbox alone", async () => {
+    const before = plantCard();
+    const sent = [
+      { name: "huddle_render", arguments: { surface: JSON.parse(swapText) } },
+      { name: "huddle_render", arguments: { surface: JSON.parse(message({ deleteSurface: { surfaceId } })) } },
+      { name: "huddle_show", arguments: { surface: JSON.parse(swapText) } },
+      { name: "huddle_ask", arguments: { surface: JSON.parse(message({ createSurface: { surfaceId, catalogId: "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json", components: [{ id: "root", component: "Text", text: "Allow ls?" }] } })) } },
+      { name: "huddle_wait", arguments: { surfaceId, timeoutSeconds: 1 } },
+      { name: "huddle_wait", arguments: { surfaceId, timeoutSeconds: 1, keep: true } },
+      { name: "huddle_detach", arguments: { surfaceId } },
+      { name: "huddle_respond", arguments: { surfaceId, functionCallId: "c1", value: 1 } },
+      { name: "huddle_close", arguments: { surfaceId } },
+    ];
+    const lines = sent.map((params, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params }));
+    const result = await cli(["mcp"], terminal, PATH, lines.join("\n") + "\n");
+    const responses = result.out.trim().split("\n").map((l) => json(l)).sort((a, b) => Number(a.id) - Number(b.id));
+    expect(responses.length).toBe(sent.length);
+    for (const response of responses) {
+      const tool = response.result as { isError: boolean; content: { text: string }[] };
+      expect(tool.isError).toBe(true);
+      expect(tool.content[0]?.text).toContain(refusal);
+    }
+    expect(snapshot()).toEqual(before);
+  });
+});

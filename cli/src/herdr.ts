@@ -60,9 +60,24 @@ export interface Config {
   hook: boolean;
   /** Enable the Huddle button in the tab bar and allow callers to use the panel. */
   enabled: boolean;
+  /** The Comment in Huddle button over text selected in an agent's terminal. The mod reads it. */
+  commentChip: boolean;
+  /** Record answered questions in data/huddle/history. The mod reads it. */
+  history: boolean;
+  /** The badge with the number of pending questions. The mod reads it. */
+  badge: boolean;
+  /** The sound for a new question. The mod reads it. */
+  sound: boolean;
+  /** Show Claude Code permission requests as cards. Needs hook. */
+  permissions: boolean;
+  /** Show Claude Code plans (ExitPlanMode) as cards for approval. Needs hook. */
+  plans: boolean;
 }
 
-const DEFAULT_CONFIG: Config = { open: "auto", layout: { panel: "panel", stack: "panel-body", child: "huddle" }, closePanel: true, hook: true, enabled: true };
+const DEFAULT_CONFIG: Config = {
+  open: "auto", layout: { panel: "panel", stack: "panel-body", child: "huddle" }, closePanel: true, hook: true, enabled: true,
+  commentChip: true, history: true, badge: true, sound: true, permissions: true, plans: true,
+};
 
 export function readConfig(): Config {
   const file = join(dataDir(), "config.json");
@@ -82,6 +97,12 @@ export function readConfig(): Config {
       closePanel: r.closePanel !== false,
       hook: r.hook !== false,
       enabled: r.enabled !== false,
+      commentChip: r.commentChip !== false,
+      history: r.history !== false,
+      badge: r.badge !== false,
+      sound: r.sound !== false,
+      permissions: r.permissions !== false,
+      plans: r.plans !== false,
     };
   } catch {
     return DEFAULT_CONFIG;
@@ -90,7 +111,7 @@ export function readConfig(): Config {
 
 const HERDR_APP_TIMEOUT_MS = 10_000;
 
-async function herdrApp(args: string[]): Promise<{ code: number; out: string }> {
+export async function herdrApp(args: string[]): Promise<{ code: number; out: string }> {
   try {
     const proc = Bun.spawn(["herdr-app", ...args], { stdout: "pipe", stderr: "pipe" });
     // A hung herdr-app must not hold the agent: callers read a killed call as a failure.
@@ -104,7 +125,7 @@ async function herdrApp(args: string[]): Promise<{ code: number; out: string }> 
   }
 }
 
-const run = (command: string, args: JsonObject) => herdrApp(["do", command, JSON.stringify(args)]);
+export const run = (command: string, args: JsonObject) => herdrApp(["do", command, JSON.stringify(args)]);
 
 /** Check whether the Herdr app is running so the panel can render. */
 export async function appRunning(): Promise<boolean> {
@@ -170,6 +191,17 @@ export async function followShownTab(terminal: string, visit: TabVisit): Promise
 export async function agentOnScreen(terminal: string): Promise<boolean> {
   const [placement, tab] = await Promise.all([placementOf(terminal), shownTab()]);
   return Boolean(placement && tab && placement.tab === tab);
+}
+
+/**
+ * Whether the user can see a card for this terminal right now, which is when a hook may use the panel:
+ * the agent's tab is on screen, or the sidebar is alive and showing Huddle (it lists every tab).
+ * A terminal Herdr no longer lists never counts, since its cards would never show.
+ */
+export async function agentVisible(terminal: string): Promise<boolean> {
+  if (await agentOnScreen(terminal)) return true;
+  if (!sidebarAlive() || (await placementOf(terminal)) === null) return false;
+  return Boolean((await layoutTarget())?.showing);
 }
 
 interface PaneRecord { pane: string; tab: string; at: number }
@@ -323,11 +355,21 @@ export function findSidebarBlock(root: LayoutNode, layout: string): LayoutTarget
   return walk(root, []);
 }
 
-export async function layoutTarget(): Promise<LayoutTarget | null> {
+/** The name of the layout the window shows, or null when Herdr does not answer. */
+export async function shownLayout(): Promise<string | null> {
   const status = await herdrApp(["status"]);
-  let name: string | null = null;
-  try { name = (JSON.parse(status.out) as { layout?: string }).layout ?? null; } catch { return null; }
-  if (!name || !/^[A-Za-z0-9_.-]+$/.test(name)) return null;
+  if (status.code !== 0) return null;
+  try {
+    const name = (JSON.parse(status.out) as { layout?: unknown }).layout;
+    return typeof name === "string" && /^[A-Za-z0-9_.-]+$/.test(name) ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function layoutTarget(): Promise<LayoutTarget | null> {
+  const name = await shownLayout();
+  if (!name) return null;
   const root = effectiveLayout(name);
   return root ? findSidebarBlock(root, name) : null;
 }

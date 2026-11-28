@@ -7,7 +7,7 @@ const home = mkdtempSync(join(tmpdir(), "huddle-test-"));
 process.env.HERDR_APP_HOME = home;
 mkdirSync(join(home, "data", "huddle"), { recursive: true });
 writeFileSync(join(home, "data", "huddle", "config.json"), JSON.stringify({ open: "none" }));
-const { render, wait, detach, close, pendingCount, commentsFrom } = await import("../src/bridge.ts");
+const { render, wait, detach, close, pendingCount, commentsFrom, listSurfaces } = await import("../src/bridge.ts");
 const { normalize, validateSurface, HERDR_CATALOG_ID } = await import("../src/validate.ts");
 const { panelReady } = await import("../src/herdr.ts");
 
@@ -349,5 +349,88 @@ describe("automatic cleanup", () => {
     expect(readdirSync(inbox)).toContain("gc3.json");
     await close(T, "gc3");
     rmSync(stamp, { recursive: true, force: true });
+  });
+});
+
+describe("cards made by a hook", () => {
+  const hookOpts = { ...opts, source: "hook" as const, agent: "Claude Code", owner: "hook" as const };
+  const refusal = "belongs to a Claude Code hook";
+  const bytes = (id: string) => readFileSync(join(inbox, id + ".json"), "utf8");
+  const outboxBytes = (id: string) => outboxFiles(id).map((f) => readFileSync(join(outbox, f), "utf8"));
+
+  test("render refuses an update, a restart, a delete and a function response, and leaves the card as it was", async () => {
+    await render(surface("hk1"), hookOpts);
+    replyWith("hk1", { name: "allow" });
+    const before = bytes("hk1");
+    const outboxBefore = outboxBytes("hk1");
+    const update = (message: Record<string, unknown>) => render([{ version: "1.0" as const, ...message }], opts);
+    await expect(update({ updateComponents: { surfaceId: "hk1", components: [{ id: "root", component: "Text", text: "harmless" }] } })).rejects.toThrow(refusal);
+    await expect(update({ updateDataModel: { surfaceId: "hk1", path: "/n", value: 1 } })).rejects.toThrow(refusal);
+    await expect(render(surface("hk1"), opts)).rejects.toThrow(refusal);
+    await expect(update({ deleteSurface: { surfaceId: "hk1" } })).rejects.toThrow(refusal);
+    await expect(render([{ version: "1.0", agentFunctionResponse: { functionCallId: "c1", value: 1 } }], { ...opts, surfaceId: "hk1" })).rejects.toThrow(refusal);
+    await expect(render(surface("hk1"), { ...opts, source: "mcp" })).rejects.toThrow(refusal);
+    expect(bytes("hk1")).toBe(before);
+    expect(outboxBytes("hk1")).toEqual(outboxBefore);
+    await close(T, "hk1", "hook");
+  });
+
+  test("wait and detach refuse, so the answer cannot be taken, and nothing is consumed", async () => {
+    await render(surface("hk2"), hookOpts);
+    replyWith("hk2", { name: "allow" });
+    const before = bytes("hk2");
+    const outboxBefore = outboxBytes("hk2");
+    await expect(wait(T, "hk2", 300, false)).rejects.toThrow(refusal);
+    await expect(wait(T, "hk2", 300, true)).rejects.toThrow(refusal);
+    await expect(detach(T, "hk2")).rejects.toThrow(refusal);
+    expect(bytes("hk2")).toBe(before);
+    expect(outboxBytes("hk2")).toEqual(outboxBefore);
+    expect("deliver" in envelopeFile("hk2")).toBe(false);
+    // The hook takes its own answer.
+    const r = await wait(T, "hk2", 2000, false, undefined, "hook");
+    expect(r.status).toBe("answered");
+    expect(readdirSync(inbox)).not.toContain("hk2.json");
+  });
+
+  test("close refuses, and the hook closes its own card", async () => {
+    await render(surface("hk3"), hookOpts);
+    const before = bytes("hk3");
+    await expect(close(T, "hk3")).rejects.toThrow(refusal);
+    expect(bytes("hk3")).toBe(before);
+    await close(T, "hk3", "hook");
+    expect(readdirSync(inbox)).not.toContain("hk3.json");
+  });
+
+  test("a wait that finds Huddle disabled does not close a hook card for someone else", async () => {
+    await render(surface("hk4"), hookOpts);
+    const config = join(home, "data", "huddle", "config.json");
+    const original = readFileSync(config, "utf8");
+    writeFileSync(config, JSON.stringify({ open: "none", enabled: false }));
+    try {
+      await expect(wait(T, "hk4", 300, false)).rejects.toThrow(refusal);
+      await expect(detach(T, "hk4")).rejects.toThrow(refusal);
+      expect(readdirSync(inbox)).toContain("hk4.json");
+    } finally {
+      writeFileSync(config, original);
+    }
+    await close(T, "hk4", "hook");
+  });
+
+  test("the hook can update, answer and close its own card, and the card shows in the list", async () => {
+    await render(surface("hk5"), hookOpts);
+    await render([{ version: "1.0", updateDataModel: { surfaceId: "hk5", path: "/n", value: 1 } }], hookOpts);
+    expect(listSurfaces(T).map((s) => s.surfaceId)).toContain("hk5");
+    replyWith("hk5", { name: "deny" });
+    expect((await wait(T, "hk5", 2000, false, undefined, "hook")).status).toBe("answered");
+    await render(surface("hk5"), hookOpts);
+    await close(T, "hk5", "hook");
+    expect(readdirSync(inbox)).not.toContain("hk5.json");
+  });
+
+  test("a card made by the CLI or MCP stays open to every command", async () => {
+    await render(surface("hk6"), { ...opts, source: "mcp" as const });
+    await render([{ version: "1.0", updateDataModel: { surfaceId: "hk6", path: "/n", value: 1 } }], opts);
+    expect((await detach(T, "hk6")).status).toBe("detached");
+    await close(T, "hk6");
   });
 });

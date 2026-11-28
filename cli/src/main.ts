@@ -10,6 +10,7 @@ import { parseMessages, ValidationError, COMPONENT_NAMES, FUNCTION_NAMES, HERDR_
 import { parseAsk, quickAsk, type AskInput } from "./ask-user-question.ts";
 import { runMcp } from "./mcp.ts";
 import { runClaudeHook } from "./hook-claude.ts";
+import { setup } from "./setup.ts";
 import { VERSION } from "./version.ts";
 import type { JsonObject, JsonValue } from "./types.ts";
 
@@ -31,8 +32,9 @@ const HELP = "herdr-huddle " + VERSION + ": questions, info cards and comments i
 "  herdr-huddle catalog                                    List supported components and functions\n" +
 "  herdr-huddle skill                                      Print the agent manual: surface format, components, examples\n" +
 "  herdr-huddle doctor                                     Check the installation\n" +
+"  herdr-huddle setup [--apply]                            Dock Huddle in the sidebar next to Files and Changes: print the plan, or do it\n" +
 "  herdr-huddle mcp                                        Run the MCP server (stdio)\n" +
-"  herdr-huddle hook claude                                Run the Claude Code hook (AskUserQuestion)\n\n" +
+"  herdr-huddle hook claude                                Run the Claude Code hook (AskUserQuestion, permission requests, plans)\n\n" +
 "Asynchronous answers: ask --async, or detach after a pending wait, ends your wait. Finish your turn: the user's answer arrives in this\n" +
 "terminal as a message that starts with [Huddle]. Without a reply the surface stays in the panel until the user answers or dismisses it.\n\n" +
 "Global: --pretty indents the JSON output, which is a single compact line by default.\n" +
@@ -227,6 +229,7 @@ async function main(): Promise<void> {
       const state = terminal ? await terminalState(terminal) : null;
       return print({ version: VERSION, terminal, terminalState: state, ...(state === "missing" && terminal ? { hint: staleTerminalHint(terminal) } : {}), herdrApp: running ? "running" : "not running or missing from PATH", dataDir: dataDir(), config: readConfig(), ok: Boolean(terminal) && running && state !== "missing" });
     }
+    case "setup": return print(await setup(bool(args, "--apply")));
     case "skill": case "--skill": {
       // The manual ships with the CLI, so agents do not depend on an installed skill.
       const manual = readFileSync(new URL("../../skills/herdr-huddle/SKILL.md", import.meta.url), "utf8");

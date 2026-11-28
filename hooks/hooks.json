@@ -11,6 +11,18 @@
           }
         ]
       }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/cli/bin/herdr-huddle\" hook claude",
+            "timeout": 1800
+          }
+        ]
+      }
     ]
   }
 }

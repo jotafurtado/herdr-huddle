@@ -55,6 +55,22 @@ function readEnvelope(terminal: string, surfaceId: string): Envelope | null {
   try { return JSON.parse(readFileSync(file, "utf8")) as Envelope; } catch { return null; }
 }
 
+/**
+ * Who is calling the bridge. Only the Claude Code hook, running in this process, passes "hook". No
+ * command, flag, environment variable or MCP argument sets it, so an agent cannot claim it.
+ */
+export type Owner = "hook";
+
+/**
+ * A card made by the hook (a permission request, a plan, an AskUserQuestion) belongs to the hook.
+ * Another caller could swap what the card shows while the real request waits, or take the answer.
+ */
+function refuseHookCard(envelope: Envelope | null, owner: Owner | undefined): void {
+  if (envelope?.source === "hook" && owner !== "hook") {
+    throw new ValidationError(["Surface \"" + envelope.surfaceId + "\" belongs to a Claude Code hook. It cannot be changed, answered, detached or closed with herdr-huddle."]);
+  }
+}
+
 function writeEnvelope(envelope: Envelope): void {
   const text = JSON.stringify(envelope);
   if (Buffer.byteLength(text) > MAX_ENVELOPE_BYTES) {
@@ -80,6 +96,8 @@ export interface RenderOptions {
   deliver?: boolean;
   /** For messages without their own surfaceId, such as agentFunctionResponse. */
   surfaceId?: string;
+  /** Set by the hook alone. Without it, a surface made by a hook is off limits. */
+  owner?: Owner;
 }
 
 /**
@@ -98,6 +116,8 @@ export async function render(messages: A2uiMessage[], options: RenderOptions): P
     pruneClosedInfo(options.terminal);
     const creates = messages.some((m) => "createSurface" in m);
     const previous = readEnvelope(options.terminal, surfaceId);
+    // Covers every message: updates, a new createSurface with the same id, deleteSurface and responses.
+    refuseHookCard(previous, options.owner);
     if (!creates && !previous) throw new ValidationError(["Surface \"" + surfaceId + "\" does not exist. Start with createSurface."]);
     const restart = creates || !previous || previous.answeredAt !== undefined;
     // Accept an agentFunctionResponse only for an unanswered call already delivered by wait.
@@ -229,8 +249,10 @@ export function pendingCount(terminal: string): number {
  * Wait up to timeoutMs for a response. Use keep to leave the surface open after the answer.
  * An aborted signal stops the wait without consuming a reply, as in an MCP cancellation.
  */
-export async function wait(terminal: string, surfaceId: string, timeoutMs: number, keep: boolean, signal?: AbortSignal): Promise<WaitResult> {
+export async function wait(terminal: string, surfaceId: string, timeoutMs: number, keep: boolean, signal?: AbortSignal, owner?: Owner): Promise<WaitResult> {
   checkId(surfaceId);
+  // Before anything else, so a hook card is not even closed on the way out when Huddle is disabled.
+  refuseHookCard(readEnvelope(terminal, surfaceId), owner);
   const deadline = Date.now() + timeoutMs;
   mkdirSync(outboxDir(terminal), { recursive: true });
   let lastPanelCheck = Date.now();
@@ -243,12 +265,13 @@ export async function wait(terminal: string, surfaceId: string, timeoutMs: numbe
   for (;;) {
     if (signal?.aborted) return pending();
     if (!isEnabled()) {
-      await close(terminal, surfaceId);
+      await close(terminal, surfaceId, owner);
       return { status: "disabled", surfaceId, hint: DISABLED_HINT };
     }
     const taken = await withLock(terminal, async () => {
       const envelope = readEnvelope(terminal, surfaceId);
       if (!envelope) return { closed: true as const };
+      refuseHookCard(envelope, owner);
       // Once detached, the mod owns the answer. Taking it here would lose it or send it twice.
       if (envelope.deliver === "terminal") return { detached: true as const };
       return takeUnderLock(terminal, envelope, keep);
@@ -305,12 +328,14 @@ export const askedResult = (surfaceId: string): AskedResult => ({ status: "asked
  * Stop waiting for a question and let the mod send the answer to this terminal. Under the terminal's
  * lock, so an answer clicked a moment ago is returned here, as wait would, and not lost.
  */
-export async function detach(terminal: string, surfaceId: string): Promise<WaitResult> {
+export async function detach(terminal: string, surfaceId: string, owner?: Owner): Promise<WaitResult> {
   checkId(surfaceId);
+  refuseHookCard(readEnvelope(terminal, surfaceId), owner);
   if (!isEnabled()) return { status: "disabled", surfaceId, hint: DISABLED_HINT };
   const taken = await withLock(terminal, async () => {
     const envelope = readEnvelope(terminal, surfaceId);
     if (!envelope) return { closed: true as const };
+    refuseHookCard(envelope, owner);
     if (envelope.deliver === "terminal") return { detached: true as const };
     if ((envelope.kind ?? "ask") !== "ask") throw new ValidationError(["Surface \"" + surfaceId + "\" is not a question. Only a question can be detached."]);
     if (envelope.answeredAt !== undefined) return { closed: true as const };
@@ -382,9 +407,10 @@ function waitForChange(dir: string, ms: number, signal?: AbortSignal): Promise<v
 }
 
 /** Remove the surface from the panel. */
-export async function close(terminal: string, surfaceId: string): Promise<void> {
+export async function close(terminal: string, surfaceId: string, owner?: Owner): Promise<void> {
   checkId(surfaceId);
   await withLock(terminal, async () => {
+    refuseHookCard(readEnvelope(terminal, surfaceId), owner);
     rmSync(inboxFile(terminal, surfaceId), { force: true });
     clearReplies(terminal, surfaceId);
   });
