@@ -58,7 +58,7 @@ export interface SliderControl {
   lastWritten: SliderValue | null; live: SliderValue; component: Component; ctx: EvalContext;
 }
 export interface FilterControl {
-  kind: "filter"; state: InputState; states: Releasable[]; query: string; component?: Component; ctx?: EvalContext;
+  kind: "filter"; state: InputState; states: Releasable[]; query: string; focused: boolean; component?: Component; ctx?: EvalContext;
 }
 export interface DateTimeControl {
   kind: "datetime"; mode: "date" | "time" | "datetime"; state: InputState; calendar: CalendarStateHandle | null; states: Releasable[];
@@ -105,6 +105,8 @@ export interface Host {
   theme: Theme;
   controls: import("./render.js").Controls;
   toggles: Map<string, number | boolean>;
+  /** The numbers the active card shows while the panel has the keyboard, by hintKey. Empty otherwise. */
+  hints: Map<string, number>;
   dispatch(entry: Entry, c: Component, ctx: EvalContext, cx: Cx): void;
   changed(entry: Entry, cx: Cx): void;
   openUrl(url: string, cx: Cx): void;

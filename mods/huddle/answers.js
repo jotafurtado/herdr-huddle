@@ -201,3 +201,78 @@ export function historyRecord(card, action, dataModel) {
   if (card.quick) return { ...record, outcome: "answered", answers: answersFrom(card.quick, action.name, context, dataModel, comments) };
   return { ...record, outcome: "answered", action: { name: action.name, context }, ...(Object.keys(comments).length ? { comments } : {}) };
 }
+
+// ---------- Recent list ----------
+
+/** How many records the Recent list shows. */
+export const RECENT_LIMIT = 30;
+/** The longest result line of a record. */
+export const RECENT_LINE_MAX = 200;
+
+/**
+ * A record written by the mod at data/huddle/history/<answeredAtMs>-<id>.json.
+ * @typedef {object} HistoryRecord
+ * @property {number} v
+ * @property {string} surfaceId
+ * @property {string} terminal
+ * @property {string} agent
+ * @property {string | null} title
+ * @property {number} answeredAt
+ * @property {string} outcome answered, dismissed, answerInTerminal or comment.
+ * @property {{ name?: string; context?: Record<string, unknown> }} [action]
+ * @property {Record<string, string>} [answers]
+ * @property {string} [comment]
+ * @property {boolean} [redacted]
+ */
+
+
+/** One line of at most 200 characters, with an ellipsis when it was cut. @param {string} text @returns {string} */
+const oneLine = (text) => {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > RECENT_LINE_MAX ? line.slice(0, RECENT_LINE_MAX - 1) + "…" : line;
+};
+
+/**
+ * The record in a history file, or null when the text is not one.
+ * @param {string} text @returns {HistoryRecord | null}
+ */
+export function readRecord(text) {
+  /** @type {unknown} */
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return null; }
+  if (!isObject(parsed) || parsed.v !== 1) return null;
+  if (typeof parsed.surfaceId !== "string" || typeof parsed.outcome !== "string" || typeof parsed.answeredAt !== "number") return null;
+  return /** @type {HistoryRecord} */ (/** @type {unknown} */ (parsed));
+}
+
+/**
+ * The history file names, newest first. The name starts with the answer's time in milliseconds.
+ * @param {string[]} names @returns {string[]}
+ */
+export function newestFirst(names) {
+  return names.filter((n) => /^\d+-.+\.json$/.test(n)).sort((a, b) => Number(b.split("-")[0]) - Number(a.split("-")[0]));
+}
+
+/**
+ * The one line that says what a record's answer was: Question: answer for a quick card; the action name and
+ * its context for a custom one; Dismissed; Answered in Terminal; the comment; Redacted.
+ * @param {HistoryRecord} record @returns {string}
+ */
+export function recentLine(record) {
+  switch (record.outcome) {
+    case "dismissed": return "Dismissed";
+    case "answerInTerminal": return "Answered in Terminal";
+    case "comment": return oneLine(String(record.comment ?? "")) || "Comment";
+    case "answered": {
+      if (record.redacted) return "Redacted";
+      if (isObject(record.answers)) {
+        const pairs = Object.entries(record.answers).filter(([, answer]) => typeof answer === "string");
+        if (pairs.length) return oneLine(pairs.map(([question, answer]) => question + (/[?:.!]$/.test(question) ? " " : ": ") + answer).join("; "));
+      }
+      const name = typeof record.action?.name === "string" ? record.action.name : "";
+      const context = isObject(record.action?.context) && Object.keys(record.action.context).length ? JSON.stringify(record.action.context) : "";
+      return oneLine(name + (context ? " " + context : "")) || "Answered";
+    }
+    default: return oneLine(record.outcome);
+  }
+}

@@ -3,9 +3,10 @@
 // written by the herdr-huddle CLI, and writes renderer-to-agent actions to .../outbox/.
 //
 // props { terminal }   panel for one agent, opened beside it by the CLI
-// props {}             sidebar block that shows questions from agents in the active tab,
-//                      with one subtab per agent. It opens when a question arrives
-//                      and restores the sidebar after the answer.
+// props {}             sidebar block that shows questions from agents in the active tab (or in every tab,
+//                      with the All Tabs scope), with one subtab per agent. It opens when a question
+//                      arrives in the tab on screen and restores the sidebar after the answer. It sets
+//                      the Dock badge and plays a sound for each new question.
 // props { example }    displays mods/huddle/examples/<example>.json without writing files
 //
 // A question the agent detached from (envelope.deliver === "terminal") is answered by whichever
@@ -13,15 +14,21 @@
 // delivery follows the files, not the click, so it also runs after a reload and when the agent
 // detaches after the click. Each answer the user gives is recorded in data/huddle/history/.
 //
+// The panel takes the keyboard only when asked (the Focus Huddle command, or pane.go), never from a click:
+// the root tracks focus only while this.keyboard is on. Then keys.js maps the keys: j/k or the arrows pick
+// the active card, 1 to 9 pick one of its choices, Enter sends, Backspace dismisses, t answers in the terminal and
+// Esc gives the keyboard back to where it was (the terminal that had it, else the pane to the left).
+//
 // Author: Jota Furtado. MIT license.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import * as fs from "fs/promises";
-import { theme, props, appHome, readTextFile, writeTextFile, watchFolder, checking, notify, agents, panes, terminals, focused, run, layout, shared, hc, openOverlay, closeOverlay } from "herdr";
+import { theme, props, appHome, readTextFile, writeTextFile, watchFolder, checking, notify, agents, panes, terminals, focused, run, layout, shared, hc, openOverlay, closeOverlay, nextCommand, setBadge, playSound } from "herdr";
 import { Surface, buildAction, callFunction, evaluate, failedChecks, replyBody, safeUrl, RENDERER_FUNCTIONS } from "./model.js";
-import { Controls, prepare, renderSurface, invalidInputs, commentsOf, button, icon } from "./render.js";
+import { Controls, prepare, renderSurface, invalidInputs, commentsOf, button, icon, choicesFor, chooseOption } from "./render.js";
+import { keyCommand, moveActive, hintKey } from "./keys.js";
 import { EXAMPLES } from "./examples/index.js";
-import { deliveryText, hasObscuredField, historyRecord } from "./answers.js";
+import { deliveryText, hasObscuredField, historyRecord, newestFirst, readRecord, recentLine, RECENT_LIMIT } from "./answers.js";
 
 /** @typedef {import("./types").Entry} Entry */
 /** @typedef {import("./types").Host} Host */
@@ -42,7 +49,9 @@ import { deliveryText, hasObscuredField, historyRecord } from "./answers.js";
 /** @typedef {import("./types").SidebarBlock} SidebarBlock */
 /** @typedef {import("./types").StackStep} StackStep */
 /** @typedef {import("./types").RestoreSnapshot} RestoreSnapshot */
-/** @typedef {{ enabled: boolean; open: string; closePanel: boolean; commentChip: boolean; history: boolean }} PanelConfig */
+/** @typedef {{ enabled: boolean; open: string; closePanel: boolean; commentChip: boolean; history: boolean; badge: boolean; sound: boolean }} PanelConfig */
+/** @typedef {import("./answers.js").HistoryRecord} HistoryRecord */
+/** @typedef {import("./keys.js").Choice} Choice */
 /** @typedef {import("./answers.js").PanelAction} PanelAction */
 /** @typedef {{ path: string; at: number; message: OutgoingMessage; dataModel?: unknown }} OutboxFile */
 /** @typedef {SidebarBlock & { layout: string; userSized: (id: string) => boolean }} SidebarState */
@@ -72,11 +81,32 @@ const CLOSE_AFTER_MS = 1600;
 const PANEL_NAME = "Huddle";
 const TICK_MS = 600;
 const SIDEBAR_BEAT_MS = 5000;
+/** Wait after turning the keyboard mode on, so the root is drawn with track_focus before it gets the focus. */
+const KEYBOARD_FOCUS_DELAY_MS = 60;
+/** Without ever seeing the handle focused, the keyboard mode ends after this long. */
+const KEYBOARD_GRACE_MS = 2000;
 const COMFORTABLE_WIDTH = 440;
 /** A delivery turn held longer than this is a copy that died holding it. */
 const TURN_STALE_MS = 60000;
 /** A card marked sent whose reply vanished from the outbox this long ago was not delivered. */
 const REOPEN_AFTER_MS = 5000;
+/** The sidebar's scope, remembered between runs. */
+const SCOPE_KEY = "huddle.scope";
+
+/** A pending question. An info card never waits for an answer. @param {Entry} e */
+const asking = (e) => e.status === "pending" && e.kind !== "info";
+/** Open cards first, then by arrival. @param {Entry} a @param {Entry} b */
+const byAge = (a, b) => (a.status === b.status ? (a.createdAt ?? 0) - (b.createdAt ?? 0) : a.status === "pending" ? -1 : 1);
+
+/** One record of each kind, drawn by herdr-app check so the Recent list is exercised. @type {HistoryRecord[]} */
+const SAMPLE_RECORDS = [
+  { v: 1, surfaceId: "s1", terminal: "t1", agent: "Claude Code", title: "Pick a Deployment Target", answeredAt: Date.now(), outcome: "answered", answers: { "Which environment?": "Staging" } },
+  { v: 1, surfaceId: "s2", terminal: "t1", agent: "Codex", title: null, answeredAt: Date.now(), outcome: "answered", action: { name: "confirm", context: { replicas: 3 } } },
+  { v: 1, surfaceId: "s3", terminal: "t1", agent: "Codex", title: "Secret", answeredAt: Date.now(), outcome: "answered", redacted: true },
+  { v: 1, surfaceId: "s4", terminal: "t1", agent: "Codex", title: "Cleanup", answeredAt: Date.now(), outcome: "dismissed" },
+  { v: 1, surfaceId: "s5", terminal: "t1", agent: "Codex", title: "Cleanup", answeredAt: Date.now(), outcome: "answerInTerminal" },
+  { v: 1, surfaceId: "s6", terminal: "t1", agent: "Codex", title: "Comment on Selection", answeredAt: Date.now(), outcome: "comment", comment: "Use a transaction here." },
+];
 
 export default class HuddlePanel extends View {
   /** @param {unknown} _props @param {AsyncCx} cx */
@@ -92,8 +122,42 @@ export default class HuddlePanel extends View {
     this.tab = focused()?.tab ?? null;
     /** @type {string | null} */
     this.selected = null;
+    /** The card the keyboard acts on. @type {string | null} */
+    this.active = null;
+    /**
+     * The keyboard mode: on only after Focus Huddle or pane.go, off by default so a click never takes the keyboard.
+     * Only while it is on does the root track focus and read keys. @type {boolean}
+     */
+    this.keyboard = false;
+    /** Whether the tick has seen the handle focused since the mode went on. Herdr sends no event when the keyboard leaves. */
+    this.keyboardSeen = false;
+    /** When the mode went on, in ms. */
+    this.keyboardAt = 0;
+    /** The terminal that had the keyboard before the mode went on, where Esc sends it back. @type {string | null} */
+    this.returnTo = null;
+    /** The last terminal seen focused while the mode was off. pane.go moves the focus before it sends "focus". @type {string | null} */
+    this.lastTerminal = null;
+    this.handle = cx.focus_handle();
+    this.scroll = ScrollHandle.new();
+    /** The sidebar's scope: the tab on screen or every tab. @type {"tab" | "all"} */
+    this.scope = "tab";
+    if (this.sidebar) { try { if (localStorage.getItem(SCOPE_KEY) === "all") this.scope = "all"; } catch { /* No storage: the default scope */ } }
+    /** The Recent list replaces the cards. */
+    this.showRecent = false;
+    /** @type {HistoryRecord[]} */
+    this.recent = [];
+    /** Whether the first reload ended. The Dock badge and the sound wait for it so old questions stay quiet. */
+    this.loaded = false;
+    /** The number on the Dock badge, 0 when there is none. @type {number} */
+    this.badged = 0;
+    this.badge = true;
+    this.sound = true;
+    /** The questions the sound was played for. @type {Set<string>} */
+    this.sounded = new Set();
     /** @type {string} */
     this.signature = "";
+    /** @type {string} */
+    this.viewSignature = "";
     /** @type {Set<string>} */
     this.openedFor = new Set();
     /** @type {string | null | undefined} */
@@ -142,6 +206,7 @@ export default class HuddlePanel extends View {
         try { cx.open_url(target); } catch {}
       },
       submitDefault: (entry, cx) => this.submitDefault(entry, cx),
+      hints: new Map(),
     };
     if (p.example || checking()) {
       // Render all examples during the check to exercise the entire renderer.
@@ -169,11 +234,24 @@ export default class HuddlePanel extends View {
       this.sidebarBeat();
       cx.timer.every(SIDEBAR_BEAT_MS, () => this.sidebarBeat());
     }
+    // Commands: pane.go and the Focus Huddle palette entry send "focus". The Toggle Huddle Scope and
+    // Toggle Huddle Recent entries send "scope" and "recent", the same as the header buttons.
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "focus") this.enterKeyboard(cx);
+        else if (command === "scope" && this.sidebar) this.setScope(this.scope === "all" ? "tab" : "all", cx);
+        else if (command === "recent") this.toggleRecent(cx);
+      }
+    });
   }
 
   async close() {
     if (this.terminal && !props()?.example && !checking()) await fs.unlink(this.presencePath()).catch(() => {});
     if (this.sidebar) await fs.unlink(this.data + "/sidebar.json").catch(() => {});
+    // Only the copy that put the number there takes it away. Known race on a reload: if the new copy sets its
+    // number before this close runs, this null erases it, and it comes back only when the total changes.
+    if (this.sidebar && this.badged) { try { setBadge(null); } catch {} this.badged = 0; }
   }
 
   /** The sidebar heartbeat lets the CLI defer opening and closing the sidebar to the mod. */
@@ -204,12 +282,24 @@ export default class HuddlePanel extends View {
     }
   }
 
-  /** Questions for the active tab. A single-agent panel shows all questions for that agent. */
-  scoped() {
-    // Examples belong to no terminal, so the closed-terminal filter must not hide them.
-    const all = [...this.entries.values()].filter((e) => e.example || this.alive(e.terminal));
+  /** Cards whose terminal still exists. Examples belong to no terminal, so the closed-terminal filter must not hide them. */
+  live() {
+    return [...this.entries.values()].filter((e) => e.example || this.alive(e.terminal));
+  }
+
+  /**
+   * The cards of the tab on screen. The sidebar opens and closes by these alone, whatever the scope. A
+   * single-agent panel shows all questions for that agent.
+   */
+  onScreen() {
+    const all = this.live();
     if (!this.sidebar) return all;
     return all.filter((e) => this.tabOf(e.terminal) === this.tab);
+  }
+
+  /** The cards the panel shows: the tab on screen, or every tab with the All Tabs scope. */
+  displayed() {
+    return this.sidebar && this.scope === "all" ? this.live() : this.onScreen();
   }
 
   /**
@@ -225,10 +315,22 @@ export default class HuddlePanel extends View {
    * @param {AsyncCx} cx
    */
   tick(cx) {
-    if (this.sidebar) this.watchSelection();
-    const tab = focused()?.tab ?? null;
+    if (this.sidebar) { this.watchSelection(); this.signal(); }
+    const now = focused();
+    if (this.keyboard) {
+      let focus = false;
+      try { focus = this.handle.is_focused(); } catch { focus = false; }
+      if (focus) this.keyboardSeen = true;
+      // The keyboard went elsewhere (a click on another pane, a popup). The first frame after the mode went on has no focus yet.
+      else if (this.keyboardSeen || Date.now() - this.keyboardAt > KEYBOARD_GRACE_MS) this.endKeyboard(cx);
+    } else if (now?.terminal) this.lastTerminal = now.terminal;
+    const tab = now?.tab ?? null;
     if (tab !== this.tab) { this.tab = tab; this.selected = null; }
-    const active = this.scoped().filter((e) => this.visible(e)).map((e) => e.key + "@" + e.createdAt + ":" + e.status);
+    const stamp = (/** @type {Entry} */ e) => e.key + "@" + e.createdAt + ":" + e.status;
+    // The view redraws when any card shown changes. The sidebar syncs only when a card of the tab on screen does.
+    const view = this.displayed().filter((e) => this.visible(e)).map(stamp).join(",");
+    if (view !== this.viewSignature) { this.viewSignature = view; cx.notify(); }
+    const active = this.onScreen().filter((e) => this.visible(e)).map(stamp);
     const signature = (this.tab ?? "") + "|" + active.join(",");
     const retry = this.retryAt && Date.now() >= this.retryAt;
     if (signature === this.signature && !retry) return;
@@ -432,7 +534,7 @@ export default class HuddlePanel extends View {
     this.commentChip = config.commentChip && config.enabled;
     if (!config.enabled || config.open === "none" || config.open === "pane") return;
     if (this.syncedTab !== this.tab) { this.syncedTab = this.tab; this.openedFor = new Set(); }
-    const here = this.scoped();
+    const here = this.onScreen();
     const pending = here.filter((e) => e.status === "pending").map((e) => e.key + "@" + e.createdAt);
     const busy = here.some((e) => this.visible(e) && !e.kept);
     if (pending.some((k) => !this.openedFor.has(k))) {
@@ -451,7 +553,7 @@ export default class HuddlePanel extends View {
     let raw = null;
     try { raw = JSON.parse((await readTextFile(this.data + "/config.json")) ?? "null"); } catch { raw = null; }
     const r = /** @type {Record<string, unknown>} */ (raw && typeof raw === "object" ? raw : {});
-    return { enabled: r.enabled !== false, open: typeof r.open === "string" ? r.open : "auto", closePanel: r.closePanel !== false, commentChip: r.commentChip !== false, history: r.history !== false };
+    return { enabled: r.enabled !== false, open: typeof r.open === "string" ? r.open : "auto", closePanel: r.closePanel !== false, commentChip: r.commentChip !== false, history: r.history !== false, badge: r.badge !== false, sound: r.sound !== false };
   }
 
   /**
@@ -563,6 +665,67 @@ export default class HuddlePanel extends View {
     try { await this.reloadInner(); this.lastError = null; } catch (error) { this.lastError = String(error instanceof Error ? error.stack ?? error.message : error); }
     // The envelope may have gained deliver after the last ingest, so look at the files again.
     try { await this.reconcile(cx); } catch (error) { this.lastError = String(error instanceof Error ? error.stack ?? error.message : error); }
+    if (this.showRecent) await this.loadRecent();
+    if (this.sidebar) {
+      try { const config = await this.readConfig(); this.badge = config.badge; this.sound = config.sound; } catch { /* Keep the last settings */ }
+      // Questions already waiting when the panel starts do not ring: only the ones that arrive later.
+      if (!this.loaded) { this.loaded = true; this.sounded = new Set(this.waiting().map((e) => e.key + "@" + e.createdAt)); }
+    }
+    cx.notify();
+  }
+
+  /** The questions waiting for an answer in every terminal that is still alive. */
+  waiting() {
+    return [...this.entries.values()].filter((e) => !e.example && e.kind === "ask" && e.status === "pending" && this.alive(e.terminal));
+  }
+
+  /**
+   * Set the Dock badge to the number of waiting questions, only when the number changes, and play the
+   * blocked sound once for the questions that arrived since the last tick. Only the sidebar copy calls it.
+   */
+  signal() {
+    if (!this.loaded) return;
+    const waiting = this.waiting();
+    const count = this.badge ? waiting.length : 0;
+    if (count !== this.badged) {
+      try { setBadge(count ? String(count) : null); this.badged = count; } catch { /* The platform has no badge */ }
+    }
+    const fresh = waiting.map((e) => e.key + "@" + e.createdAt).filter((k) => !this.sounded.has(k));
+    for (const k of fresh) this.sounded.add(k);
+    if (fresh.length && this.sound) { try { playSound("blocked"); } catch { /* No sound */ } }
+  }
+
+  /** Read the newest records of data/huddle/history. A single agent's panel keeps only that terminal's. */
+  async loadRecent() {
+    const dir = this.data + "/history";
+    /** @type {string[]} */
+    let names = [];
+    try { names = await fs.readdir(dir); } catch { names = []; }
+    /** @type {HistoryRecord[]} */
+    const records = [];
+    for (const name of newestFirst(names)) {
+      if (records.length >= RECENT_LIMIT) break;
+      const text = await readTextFile(dir + "/" + name).catch(() => /** @type {string | null} */ (null));
+      const record = text ? readRecord(text) : null;
+      if (!record || (this.terminal && record.terminal !== this.terminal)) continue;
+      records.push(record);
+    }
+    this.recent = records;
+  }
+
+  /** @param {Cx} cx */
+  toggleRecent(cx) {
+    this.showRecent = !this.showRecent;
+    cx.notify();
+    if (this.showRecent) cx.spawn(async (cx) => { await this.loadRecent(); cx.notify(); });
+  }
+
+  /** @param {"tab" | "all"} scope @param {Cx} cx */
+  setScope(scope, cx) {
+    if (scope === this.scope) return;
+    this.scope = scope;
+    this.selected = null;
+    try { localStorage.setItem(SCOPE_KEY, scope); } catch { /* Not remembered */ }
     cx.notify();
   }
 
@@ -1023,20 +1186,13 @@ export default class HuddlePanel extends View {
     });
   }
 
-  /** @param {Cx} _cx @returns {El} */
-  render(_cx) {
-    const t = colors();
-    if (this.role === "comment-chip") return this.renderChip(t);
-    this.host.theme = t;
-    /** @param {Entry} a @param {Entry} b */
-    const byAge = (a, b) => (a.status === b.status ? (a.createdAt ?? 0) - (b.createdAt ?? 0) : a.status === "pending" ? -1 : 1);
-    const entries = this.scoped().filter((e) => this.visible(e)).sort(byAge);
-    /** @param {Entry} e */
-    const asking = (e) => e.status === "pending" && e.kind !== "info";
-    const pendingHere = entries.filter(asking).length;
-    const elsewhere = this.sidebar ? [...this.entries.values()].filter((e) => asking(e) && this.alive(e.terminal) && this.tabOf(e.terminal) !== this.tab).sort(byAge) : [];
-
-    // Show one subtab per agent when multiple agents in this tab have questions.
+  /**
+   * What the panel draws: the cards of the scope, grouped by agent, and the group on show.
+   * The keyboard reads the same view the render draws.
+   */
+  view() {
+    const entries = this.displayed().filter((e) => this.visible(e)).sort(byAge);
+    // Show one subtab per agent when multiple agents in this scope have questions.
     const groups = [...new Set(entries.map((e) => e.terminal))];
     /** @param {string} terminal */
     const pendingOf = (terminal) => entries.some((e) => e.terminal === terminal && asking(e));
@@ -1046,27 +1202,161 @@ export default class HuddlePanel extends View {
       selected = mine && pendingOf(mine) ? mine : (entries.find(asking)?.terminal ?? groups[0] ?? null);
     }
     const shown = groups.length > 1 ? entries.filter((e) => e.terminal === selected) : entries;
+    return { entries, groups, selected, pendingOf, shown };
+  }
+
+  /**
+   * The cards the keyboard can act on, in the order shown, and the active one: the card picked with j/k,
+   * or the first. The Recent list has no cards.
+   * @param {Entry[]} shown
+   */
+  keyboardCards(shown) {
+    const cards = this.showRecent ? [] : shown.filter((e) => e.status === "pending");
+    return { cards, current: cards.find((e) => e.key === this.active) ?? cards[0] ?? null };
+  }
+
+  /**
+   * A key pressed while the panel has the keyboard. Nothing acts while a text field has it.
+   * @param {import("gpui-kit").KeyEvent} event @param {Cx} cx
+   */
+  onKey(event, cx) {
+    if (this.role || !this.keyboard) return;
+    const command = keyCommand(event.keystroke, this.controls.typing());
+    if (!command) return;
+    cx.stop_propagation();
+    const view = this.view();
+    const { cards, current } = this.keyboardCards(view.shown);
+    switch (command.type) {
+      case "next": case "prev": {
+        const to = moveActive(cards.map((e) => e.key), current?.key ?? null, command.type === "next" ? 1 : -1);
+        if (to === null) return;
+        this.active = to;
+        try { this.scroll.scroll_to_item(view.shown.findIndex((e) => e.key === to)); } catch { /* The list is not drawn yet */ }
+        cx.notify();
+        return;
+      }
+      case "choose": {
+        const choice = current ? choicesFor(current, this.host)[command.n - 1] : null;
+        if (current && choice) this.choose(current, choice, cx);
+        return;
+      }
+      case "submit": if (current) this.submitDefault(current, cx); return;
+      case "dismiss": if (current) this.dismiss(current, "herdr.dismiss", cx); return;
+      case "terminal": if (current?.source === "hook") this.dismiss(current, "herdr.answerInTerminal", cx); return;
+      case "leave": this.leaveKeyboard(cx); return;
+    }
+  }
+
+  /**
+   * Turn the keyboard mode on and give the handle the focus. The mode is marked and the panel redrawn first, then
+   * the focus comes after a short wait: the handle only has an element once the root is drawn with track_focus.
+   * "focus" arrives again after a popup over the panel closes, and then the mode is already on.
+   * @param {AsyncCx} cx
+   */
+  enterKeyboard(cx) {
+    if (!this.keyboard) {
+      // pane.go has moved the keyboard before it sends "focus", so focused() may already be this panel.
+      this.returnTo = focused()?.terminal ?? this.lastTerminal;
+      this.keyboard = true;
+      this.keyboardSeen = false;
+      this.keyboardAt = Date.now();
+    }
+    cx.notify();
+    cx.spawn(async (cx) => {
+      await cx.sleep(KEYBOARD_FOCUS_DELAY_MS);
+      if (!this.keyboard) return;
+      try { this.handle.focus(); } catch { /* The handle has no element yet; the grace period ends the mode */ }
+      cx.notify();
+    });
+  }
+
+  /**
+   * Turn the keyboard mode off. The root stops tracking focus and reading keys, as before the mode.
+   * @param {Cx | AsyncCx} cx
+   */
+  endKeyboard(cx) {
+    this.keyboard = false;
+    this.keyboardSeen = false;
+    cx.notify();
+  }
+
+  /**
+   * Esc: end the mode and send the keyboard back to the terminal that had it, or to the pane on the left.
+   * @param {Cx} cx
+   */
+  leaveKeyboard(cx) {
+    const back = this.returnTo;
+    this.returnTo = null;
+    this.endKeyboard(cx);
+    try {
+      if (back && this.alive(back)) run("pane.focus", { terminal: back });
+      else run("pane.go", { direction: "left" });
+    } catch { /* The command failed: the keyboard stays where it is */ }
+  }
+
+  /**
+   * Do what a click on the choice does.
+   * @param {Entry} entry @param {Choice} choice @param {Cx} cx
+   */
+  choose(entry, choice, cx) {
+    if (choice.kind === "option") { chooseOption(entry, this.host, choice, cx); return; }
+    const c = entry.surface.components.get(choice.id);
+    if (c) this.dispatch(entry, c, { surface: entry.surface, base: choice.base, index: choice.index }, cx);
+  }
+
+  /** @param {Cx} _cx @returns {El} */
+  render(_cx) {
+    const t = colors();
+    if (this.role === "comment-chip") return this.renderChip(t);
+    this.host.theme = t;
+    const { entries, groups, selected, pendingOf, shown } = this.view();
+    const pendingHere = entries.filter(asking).length;
+    const all = this.sidebar && this.scope === "all";
+    // The notice leads to the other tabs. With All Tabs they are already shown.
+    const elsewhere = this.sidebar && !all ? [...this.entries.values()].filter((e) => asking(e) && this.alive(e.terminal) && this.tabOf(e.terminal) !== this.tab).sort(byAge) : [];
     // herdr-app check draws every example. An empty panel there means the renderer was not exercised.
     if (checking() && shown.length === 0) throw new Error("The check drew no example card.");
+    if (checking()) this.renderRecent(t, SAMPLE_RECORDS);
+
+    // The keyboard mode is on: the active card gets the accent border. The numbers show only when keys can act.
+    // herdr-app check always draws them, to exercise the code.
+    const typing = this.controls.typing();
+    const inPanel = checking() || this.keyboard;
+    const { current } = this.keyboardCards(shown);
+    /** @type {Map<string, number>} */
+    const hints = new Map();
+    if (current && inPanel && !typing) choicesFor(current, this.host).forEach((c, i) => hints.set(hintKey(current.key, c.kind, c.id, c.base, c.value), i + 1));
+    this.host.hints = hints;
 
     // Match Herdr panel headers (Files, Changes) by showing the mod name without an icon.
     const header = h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b_1().border_color(t.border)
       .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(t.foreground).child(this.title()))
-      .when(elsewhere.length > 0, (el) => el.child(h_flex().id("huddle-elsewhere").h(22).px(8).gap(5).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click(() => { run("agent.focus", { terminal: elsewhere[0].terminal }); })
+      .when(elsewhere.length > 0, (el) => el.child(h_flex().id("huddle-elsewhere").flex_none().h(22).px(8).gap(5).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.setScope("all", cx))
         .child(div().size(6).rounded_full().bg(t.blocked ?? t.accent))
         .child(div().text_size(11.5).text_color(t.muted).child(elsewhere.length === 1 ? "1 in Another Tab" : elsewhere.length + " in Other Tabs"))))
-      .when(pendingHere > 0, (el) => el.child(h_flex().h(20).px(7).items_center().rounded_full().bg(t.accent).text_size(11).font_semibold().text_color(t.accent_foreground)
+      .when(this.sidebar, (el) => el.child(this.renderScope(t)))
+      .child(h_flex().id("huddle-recent-toggle").flex_none().size(26).items_center().justify_center().rounded(6).cursor_pointer()
+        .when(this.showRecent, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.toggleRecent(cx))
+        .child(svg(icon("_history")).size(15).text_color(this.showRecent ? t.accent : t.muted)))
+      .when(pendingHere > 0, (el) => el.child(h_flex().flex_none().h(20).px(7).items_center().rounded_full().bg(t.accent).text_size(11).font_semibold().text_color(t.accent_foreground)
         .child(String(pendingHere))));
+    if (this.showRecent) {
+      return v_flex().id("huddle-root").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+        .when(this.keyboard, (el) => el.track_focus(this.handle).on_key_down((e, cx) => this.onKey(e, cx)))
+        .child(header).child(this.renderRecent(t, this.recent));
+    }
     const strip = groups.length > 1 ? this.renderSubtabs(groups, selected, pendingOf, t) : null;
     const body = shown.length === 0
       ? v_flex().flex_1().items_center().justify_center().gap(8).p(24)
         .child(svg(icon("_message")).size(26).text_color(t.dim))
-        .child(div().text_size(13).font_medium().text_color(t.muted).child(this.sidebar ? "No Questions in This Tab" : "No Questions Right Now"))
+        .child(div().text_size(13).font_medium().text_color(t.muted).child(this.sidebar ? (all ? "No Questions Right Now" : "No Questions in This Tab") : "No Questions Right Now"))
         .child(div().text_size(12).text_color(t.dim).text_center().child("Questions from your agents appear here."))
         .when(this.sidebar, (el) => el.child(div().pt(6).child(button(t, "huddle-close-panel", "default", false,
           () => [svg(icon("close")).size(13), div().child("Close Panel")], (_e, cx) => { cx.spawn(async (cx) => this.closeSidebar(cx)); }))))
-      : v_flex().id("huddle-scroll").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(12).children(shown.map((e) => this.renderEntry(e, t)));
+      : v_flex().id("huddle-scroll").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).p(12).gap(12)
+        .children(shown.map((e) => this.renderEntry(e, t, inPanel && e === current)));
     // A bar above the cards sends multiple comments for the same agent in one message, away from Herdr notifications.
     const notes = shown.filter((e) => e.kind === "comment" && e.status === "pending" && !e.example);
     const batch = notes.length > 1 && new Set(notes.map((e) => e.terminal)).size === 1 ? notes : [];
@@ -1074,7 +1364,46 @@ export default class HuddlePanel extends View {
       .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(batch.length + " comments for " + this.agentName(batch[0].terminal)))
       .child(button(t, "huddle-send-notes", "primary", batch.some((e) => e.sending),
         () => [svg(icon("send")).size(13), div().child(batch.some((e) => e.sending) ? "Sending…" : "Send All to Agent")], (_e, cx) => this.sendAllComments(batch, cx))) : null;
-    return v_flex().id("huddle-root").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).child(header).when(Boolean(batchBar), (el) => el.child(batchBar)).when(Boolean(strip), (el) => el.child(strip)).child(body);
+    return v_flex().id("huddle-root").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+      .when(this.keyboard, (el) => el.track_focus(this.handle).on_key_down((e, cx) => this.onKey(e, cx)))
+      .child(header).when(Boolean(batchBar), (el) => el.child(batchBar)).when(Boolean(strip), (el) => el.child(strip)).child(body);
+  }
+
+  /**
+   * The This Tab and All Tabs control in the sidebar header.
+   * @param {Theme} t @returns {El}
+   */
+  renderScope(t) {
+    /** @param {"tab" | "all"} scope @param {string} text */
+    const segment = (scope, text) => {
+      const on = this.scope === scope;
+      return h_flex().id("huddle-scope-" + scope).h(20).px(8).items_center().justify_center().rounded(6).cursor_pointer().text_size(11.5)
+        .when(on, (el) => el.bg(t.background).border_1().border_color(t.input).font_medium().text_color(t.foreground))
+        .when(!on, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover)))
+        .on_click((_e, cx) => this.setScope(scope, cx)).child(text);
+    };
+    return h_flex().flex_none().h(26).p(2).gap(2).items_center().rounded(8).bg(t.raised).border_1().border_color(t.border)
+      .child(segment("tab", "This Tab")).child(segment("all", "All Tabs"));
+  }
+
+  /**
+   * The newest answers: the agent, the title, the time and one line saying what happened.
+   * @param {HistoryRecord[]} records @param {Theme} t @returns {El}
+   */
+  renderRecent(t, records) {
+    const label = div().flex_none().px(14).pt(10).text_size(11.5).font_medium().text_color(t.dim).child("Recent");
+    if (!records.length) {
+      return v_flex().flex_1().min_h(0).child(label).child(v_flex().flex_1().items_center().justify_center().gap(8).p(24)
+        .child(svg(icon("_history")).size(26).text_color(t.dim))
+        .child(div().text_size(13).font_medium().text_color(t.muted).child("No Answers Yet")));
+    }
+    return v_flex().flex_1().min_h(0).child(label).child(v_flex().id("huddle-recent").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(8).children(records.map((r) =>
+      v_flex().w_full().px(12).py(9).gap(3).rounded(10).border_1().border_color(t.border).bg(t.background)
+        .child(h_flex().gap(7).items_center()
+          .child(div().flex_none().text_size(12).font_medium().text_color(t.foreground).child(r.agent || "Agent"))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(r.title ?? r.surfaceId))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(ago(r.answeredAt))))
+        .child(div().text_size(12.5).text_color(t.muted).child(recentLine(r))))));
   }
 
   /**
@@ -1103,23 +1432,29 @@ export default class HuddlePanel extends View {
     return PANEL_NAME;
   }
 
-  /** @param {Entry} entry @param {Theme} t @returns {El} */
-  renderEntry(entry, t) {
+  /** @param {Entry} entry @param {Theme} t @param {boolean} [active] The keyboard acts on this card. @returns {El} */
+  renderEntry(entry, t, active = false) {
     const agent = agents().find((a) => a.address === entry.terminal);
     const who = agent?.program?.name ?? entry.agent ?? entry.terminal;
     const where = agent ? agent.space_name + " · " + agent.tab_name : entry.terminal;
     const programIcon = agent?.program?.icon;
     const sent = entry.status !== "pending";
     const id = "huddle-" + entry.key.replace(/[^A-Za-z0-9_-]/g, "_");
+    // With All Tabs, the space and tab lead to the agent.
+    const place = this.terminal ? "" : where;
+    const placeEl = this.sidebar && this.scope === "all" && !entry.example
+      ? div().id(id + "-place").flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .on_click(() => { run("agent.focus", { terminal: entry.terminal }); }).child(place)
+      : div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(place);
     const top = h_flex().gap(7).items_center()
       .child(programIcon ? (agent.program.tint ? svg(programIcon).size(14).text_color(t.foreground) : image(programIcon).w(14)) : svg(icon("_terminal")).size(14).text_color(t.muted))
       .child(div().text_size(12).font_medium().text_color(t.foreground).child(who))
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.terminal ? "" : where))
+      .child(placeEl)
       .child(div().text_size(11).text_color(t.dim).child(entry.example ? "" : ago(entry.createdAt)))
       .when(!sent, (el) => el.child(h_flex().id(id + "-dismiss").size(22).items_center().justify_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => this.dismiss(entry, "herdr.dismiss", cx)).child(svg(icon("close")).size(13).text_color(t.muted))));
     const info = entry.kind === "info";
-    const card = v_flex().w_full().p(14).gap(12).rounded(12).border_1().border_color(sent || info ? t.border : t.input).bg(t.background)
+    const card = v_flex().w_full().p(14).gap(12).rounded(12).border_1().border_color(active && !sent ? t.accent : sent || info ? t.border : t.input).bg(t.background)
       .child(top)
       .when(Boolean(entry.title), (el) => el.child(div().text_size(14).font_semibold().text_color(t.foreground).child(entry.title)))
       .child(div().w_full().when(sent, (el) => el.opacity(0.6)).child(renderSurface(entry, this.host)))
@@ -1208,7 +1543,8 @@ function ago(ms) {
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
   if (s < 60) return "now";
   if (s < 3600) return Math.floor(s / 60) + " min";
-  return Math.floor(s / 3600) + " h";
+  if (s < 86400) return Math.floor(s / 3600) + " h";
+  return Math.floor(s / 86400) + " d";
 }
 
 /**

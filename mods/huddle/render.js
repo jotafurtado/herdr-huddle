@@ -5,6 +5,7 @@ import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, SliderState, Slider, SliderTrack, SliderIndicator, SliderThumb, CalendarState, TextView, Tabs, Tab } from "gpui-base";
 import { evaluate, evalString, expandChildren, failedChecks, isBinding, resolvePath, clone } from "./model.js";
 import { renderHerdr } from "./herdr-catalog.js";
+import { choicesOf, hintKey } from "./keys.js";
 
 /** @typedef {import("./types").Entry} Entry */
 /** @typedef {import("./types").Host} Host */
@@ -59,6 +60,11 @@ export class Controls {
   }
   /** @template {ControlRecord} R @param {string} key @param {R} value @returns {R} */
   set(key, value) { this.map.set(key, value); return value; }
+  /** Whether a text field (an input, a textarea, a filter or a date field) has the keyboard. */
+  typing() {
+    for (const record of this.map.values()) if ("focused" in record && record.focused) return true;
+    return false;
+  }
   /** @param {string} prefix */
   releaseSurface(prefix) {
     for (const [key, value] of this.map) {
@@ -227,8 +233,10 @@ function prepareControl(entry, c, key, ctx, host) {
   }
   if (c.component === "ChoicePicker" && c.filterable && !existing) {
     const state = InputState.new({ placeholder: "Filter options" });
-    const record = controls.set(key, /** @type {import("./types").FilterControl} */ ({ kind: "filter", state, states: [state], query: "" }));
+    const record = controls.set(key, /** @type {import("./types").FilterControl} */ ({ kind: "filter", state, states: [state], query: "", focused: false }));
     state.on("change", (_e, cx) => { record.query = state.value(); cx.notify(); });
+    state.on("focus", (_e, cx) => { record.focused = true; cx.notify(); });
+    state.on("blur", (_e, cx) => { record.focused = false; cx.notify(); });
     return;
   }
   if (c.component === "DateTimeInput") {
@@ -404,10 +412,12 @@ function renderNode(entry, host, id, base, index, depth, flags) {
       const disabled = flags.disabled || own.length > 0;
       const content = kids().map((ref) => child(ref, { inButton: true }));
       const inner = entry.surface.components.get(String(c.child));
+      const number = hintFor(host, entry, "button", id, base);
       if (inner && (inner.component === "Column" || inner.component === "Row" || inner.component === "Card")) {
-        return optionCard(t, domId(key), variant, disabled, content, (_e, cx) => host.dispatch(entry, c, ctx, cx));
+        return optionCard(t, domId(key), variant, disabled, content, (_e, cx) => host.dispatch(entry, c, ctx, cx), number);
       }
-      return button(t, domId(key), variant, disabled, () => content, (_e, cx) => host.dispatch(entry, c, ctx, cx));
+      const badge = number === null ? [] : [numberBadge(t, number, variant === "primary" ? t.solid_foreground : t.accent)];
+      return button(t, domId(key), variant, disabled, () => [...badge, ...content], (_e, cx) => host.dispatch(entry, c, ctx, cx));
     }
     case "TextField": {
       const record = host.controls.of(key, "text");
@@ -503,16 +513,20 @@ function renderChoice(entry, host, c, ctx, key, flags, label, errors, failed) {
   const list = chips
     ? h_flex().flex_wrap().gap(6).children(options.map((o, i) => {
       const on = selected.includes(o.value);
+      const number = hintFor(host, entry, "option", c.id, ctx.base, o.value);
       return h_flex().id(domId(key) + "-o" + i).h(28).px(11).gap(5).items_center().rounded_full().border_1().cursor_pointer()
         .border_color(on ? t.accent : t.input).bg(on ? t.selected : t.raised).text_size(12.5).text_color(t.foreground)
         .hover((s) => s.bg(t.hover)).on_click(toggle(o.value))
+        .when(number !== null, (el) => el.child(numberBadge(t, number, t.accent)))
         .when(on && multi, (el) => el.child(svg(icon("check")).size(12).text_color(t.accent)))
         .child(div().child(o.label.split("\n")[0]));
     }))
     : v_flex().gap(2).children(options.map((o, i) => {
       const on = selected.includes(o.value);
+      const number = hintFor(host, entry, "option", c.id, ctx.base, o.value);
       return h_flex().id(domId(key) + "-o" + i).gap(9).items_start().px(8).py(7).rounded(8).cursor_pointer()
         .when(on, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click(toggle(o.value))
+        .when(number !== null, (el) => el.child(numberBadge(t, number, t.accent)))
         .child(checkMark(t, on, !multi))
         .child(optionLabel(t, o.label));
     }));
@@ -580,14 +594,56 @@ function checkMark(t, on, round) {
 /**
  * A Button with a layout child renders as a left-aligned clickable card.
  * @param {Theme} t @param {string} id @param {string} variant @param {boolean} disabled @param {El[]} content @param {ClickHandler} onClick
+ * @param {number | null} [number] The key that picks it, while the panel has the keyboard.
  * @returns {El}
  */
-function optionCard(t, id, variant, disabled, content, onClick) {
+function optionCard(t, id, variant, disabled, content, onClick, number = null) {
   const primary = variant === "primary";
   let el = v_flex().id(id).w_full().px(12).py(9).gap(2).rounded(10).border_1()
     .border_color(primary ? t.accent : t.input).bg(primary ? t.selected : t.raised).text_color(t.foreground);
-  if (disabled) return el.opacity(0.5).children(content);
-  return el.cursor_pointer().hover((s) => s.border_color(t.accent).bg(t.hover)).on_click(onClick).children(content);
+  const body = number === null ? content : [h_flex().w_full().gap(9).items_start().child(numberBadge(t, number, t.accent)).child(v_flex().flex_1().min_w(0).gap(2).children(content))];
+  if (disabled) return el.opacity(0.5).children(body);
+  return el.cursor_pointer().hover((s) => s.border_color(t.accent).bg(t.hover)).on_click(onClick).children(body);
+}
+
+/**
+ * The small numbered square that tells which key picks a choice.
+ * @param {Theme} t @param {number} number @param {import("./types").Color} color @returns {El}
+ */
+function numberBadge(t, number, color) {
+  return h_flex().size(16).flex_none().items_center().justify_center().rounded(4).border_1().border_color(color)
+    .text_size(10.5).font_semibold().text_color(color).child(String(number));
+}
+
+/**
+ * The number the active card shows on a choice, or null.
+ * @param {Host} host @param {Entry} entry @param {"button" | "option"} kind @param {string} id @param {string} base @param {string} [value]
+ * @returns {number | null}
+ */
+function hintFor(host, entry, kind, id, base, value) {
+  return host.hints.get(hintKey(entry.key, kind, id, base, value)) ?? null;
+}
+
+/**
+ * The card's choices as the keys 1 to 9 reach them, reading the values edited locally and each picker's filter.
+ * @param {Entry} entry @param {Host} host
+ * @returns {import("./keys.js").Choice[]}
+ */
+export function choicesFor(entry, host) {
+  return choicesOf(entry.surface, {
+    read: (c, ctx) => readValue(entry, c, "value", ctx),
+    query: (c, ctx) => host.controls.of(keyOf(entry.key, c.id, ctx.base), "filter")?.query ?? "",
+  });
+}
+
+/**
+ * Pick an option of a ChoicePicker from the keyboard, as a click on it would.
+ * @param {Entry} entry @param {Host} host @param {import("./keys.js").Choice} choice @param {Cx} cx
+ */
+export function chooseOption(entry, host, choice, cx) {
+  const c = entry.surface.components.get(choice.id);
+  if (!c || entry.status !== "pending" || !choice.next) return;
+  writeBack(entry, c, "value", { surface: entry.surface, base: choice.base, index: choice.index }, choice.next, host, cx);
 }
 
 /**

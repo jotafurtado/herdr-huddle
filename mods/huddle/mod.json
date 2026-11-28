@@ -1,6 +1,12 @@
 {
   "place": "none",
   "title": "Huddle",
+  "focusable": true,
+  "palette": [
+    { "title": "Focus Huddle", "command": "huddle.focus", "words": "huddle questions answers panel keyboard" },
+    { "title": "Toggle Huddle Scope", "command": "huddle.scope", "words": "huddle scope this tab all tabs" },
+    { "title": "Toggle Huddle Recent", "command": "huddle.recent", "words": "huddle recent history answers" }
+  ],
   "overlay": {
     "kind": "dialog",
     "width": 460,

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { answersFrom, cardLabel, commentsOf, deliveryText, hasObscuredField, historyRecord, withComment } from "../../mods/huddle/answers.js";
+import { answersFrom, cardLabel, commentsOf, deliveryText, hasObscuredField, historyRecord, newestFirst, readRecord, recentLine, withComment, RECENT_LINE_MAX } from "../../mods/huddle/answers.js";
 
 const single = [{ question: "Which database?", options: [{ label: "MySQL" }, { label: "Postgres" }] }];
 const form = [
@@ -164,5 +164,64 @@ describe("answers.js", () => {
       expect(record.quote).toBe("q".repeat(500));
       expect(historyRecord(comment, { name: "herdr.dismiss", context: {} })).toBeNull();
     });
+  });
+});
+
+describe("Recent list", () => {
+  const record = (extra) => ({ v: 1, surfaceId: "s", terminal: "t1", agent: "Claude Code", title: "Title", askedAt: 1, answeredAt: 2, ...extra });
+
+  test("a quick answer is Question: answer, several joined", () => {
+    expect(recentLine(record({ outcome: "answered", answers: { Database: "Postgres" } }))).toBe("Database: Postgres");
+    expect(recentLine(record({ outcome: "answered", answers: { A: "1", B: "2" } }))).toBe("A: 1; B: 2");
+  });
+
+  test("a question that ends in punctuation is joined to its answer by a space alone", () => {
+    expect(recentLine(record({ outcome: "answered", answers: { "Which database?": "Postgres" } }))).toBe("Which database? Postgres");
+    expect(recentLine(record({ outcome: "answered", answers: { "Pick one:": "A", "Sure!": "Yes", "Done.": "No" } }))).toBe("Pick one: A; Sure! Yes; Done. No");
+    expect(recentLine(record({ outcome: "answered", answers: { "Which option?": "Second", Name: "Jota" } }))).toBe("Which option? Second; Name: Jota");
+  });
+
+  test("a custom card is the action name and its compact context", () => {
+    expect(recentLine(record({ outcome: "answered", action: { name: "confirm", context: { replicas: 3, env: "prod" } } }))).toBe('confirm {"replicas":3,"env":"prod"}');
+    expect(recentLine(record({ outcome: "answered", action: { name: "confirm", context: {} } }))).toBe("confirm");
+    expect(recentLine(record({ outcome: "answered", action: { name: "confirm" } }))).toBe("confirm");
+  });
+
+  test("the context is cut so the whole line has at most 200 characters", () => {
+    const line = recentLine(record({ outcome: "answered", action: { name: "save", context: { text: "x".repeat(500) } } }));
+    expect(line).toHaveLength(RECENT_LINE_MAX);
+    expect(line.endsWith("…")).toBe(true);
+    expect(line.startsWith('save {"text":"xxx')).toBe(true);
+    expect(recentLine(record({ outcome: "answered", action: { name: "save", context: { text: "x".repeat(150) } } }))).toHaveLength("save ".length + '{"text":"'.length + 150 + '"}'.length);
+  });
+
+  test("dismissed, answered in the terminal, redacted and the comment text", () => {
+    expect(recentLine(record({ outcome: "dismissed" }))).toBe("Dismissed");
+    expect(recentLine(record({ outcome: "answerInTerminal" }))).toBe("Answered in Terminal");
+    expect(recentLine(record({ outcome: "answered", redacted: true, action: { name: "login" } }))).toBe("Redacted");
+    expect(recentLine(record({ outcome: "comment", comment: "Use a\n  transaction here.", quote: "> x" }))).toBe("Use a transaction here.");
+    expect(recentLine(record({ outcome: "comment", comment: "c".repeat(300) }))).toHaveLength(RECENT_LINE_MAX);
+  });
+
+  test("a record the mod does not know still gets a line", () => {
+    expect(recentLine(record({ outcome: "answered" }))).toBe("Answered");
+    expect(recentLine(record({ outcome: "answered", answers: {} }))).toBe("Answered");
+    expect(recentLine(record({ outcome: "somethingNew" }))).toBe("somethingNew");
+  });
+
+  test("readRecord accepts a v1 record and refuses anything else", () => {
+    const good = record({ outcome: "dismissed" });
+    expect(readRecord(JSON.stringify(good))).toEqual(good);
+    expect(readRecord("not json")).toBeNull();
+    expect(readRecord("[]")).toBeNull();
+    expect(readRecord("null")).toBeNull();
+    expect(readRecord(JSON.stringify({ ...good, v: 2 }))).toBeNull();
+    expect(readRecord(JSON.stringify({ ...good, answeredAt: "yesterday" }))).toBeNull();
+    expect(readRecord(JSON.stringify({ ...good, outcome: 7 }))).toBeNull();
+  });
+
+  test("newestFirst sorts by the time in the name, as a number, and drops other files", () => {
+    expect(newestFirst(["900-a.json", "1000-b.json", "20-c.json", "readme.txt", ".gc-at", "5.json", "7-x.tmp"])).toEqual(["1000-b.json", "900-a.json", "20-c.json"]);
+    expect(newestFirst([])).toEqual([]);
   });
 });
