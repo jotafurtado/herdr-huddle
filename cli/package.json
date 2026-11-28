@@ -1,6 +1,6 @@
 {
   "name": "herdr-huddle",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Huddle, A2UI for Herdr. The CLI and MCP server that connect your agents to the panel.",
   "author": "Jota Furtado",
   "license": "MIT",

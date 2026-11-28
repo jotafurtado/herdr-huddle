@@ -1,7 +1,7 @@
 {
   "name": "herdr-huddle",
-  "version": "0.0.1",
-  "description": "Huddle, A2UI for Herdr. Your agents' questions, info cards and your comments in a native panel next to the terminal. Claude Code's AskUserQuestion lands there automatically.",
+  "version": "0.1.0",
+  "description": "Huddle, A2UI for Herdr. Your agents' questions, info cards and your comments in a native panel next to the terminal. Claude Code questions, permission requests and plans land there automatically.",
   "author": {
     "name": "Jota Furtado"
   },

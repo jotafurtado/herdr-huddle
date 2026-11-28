@@ -6,6 +6,7 @@
   "plugins": [
     {
       "name": "herdr-huddle",
+      "version": "0.1.0",
       "source": "./",
       "description": "Huddle, A2UI for Herdr."
     }
