@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { render, wait, close, listSurfaces, newSurfaceId, isEnabled, DISABLED_HINT } from "./bridge.ts";
 import { currentTerminal, appRunning, dataDir, readConfig, terminalState, staleTerminalHint } from "./herdr.ts";
 import { parseMessages, ValidationError, COMPONENT_NAMES, FUNCTION_NAMES, HERDR_COMPONENT_NAMES, BASIC_CATALOG_ID, HERDR_CATALOG_ID } from "./validate.ts";
+import { parseAsk, quickAsk, type AskInput } from "./ask-user-question.ts";
 import { runMcp } from "./mcp.ts";
 import { runClaudeHook } from "./hook-claude.ts";
 import { VERSION } from "./version.ts";
@@ -12,7 +13,9 @@ import type { JsonObject, JsonValue } from "./types.ts";
 
 const HELP = "herdr-huddle " + VERSION + ": questions, info cards and comments in Huddle, the Herdr panel.\n\n" +
 "Usage:\n" +
-"  herdr-huddle ask [file|-] [--title T] [--timeout S]      Render and wait for an answer (default: 100 s)\n" +
+"  herdr-huddle ask -q TEXT [-o LABEL]... [--multi] [--header H] [--title T] [--timeout S]\n" +
+"                                                          Short form: one question with options, or free text without -o\n" +
+"  herdr-huddle ask [file|-] [--title T] [--timeout S]      Short format JSON or a custom surface; wait for the answer (default: 100 s)\n" +
 "  herdr-huddle render [file|-] [--title T]                Render or update a surface and return immediately\n" +
 "  herdr-huddle show [file|-] [--title T]                  Show an info card without blocking (table, chart, diagram, steps, metrics, code)\n" +
 "  herdr-huddle wait <surfaceId> [--timeout S] [--keep]     Wait for a surface response\n" +
@@ -23,11 +26,21 @@ const HELP = "herdr-huddle " + VERSION + ": questions, info cards and comments i
 "  herdr-huddle skill                                      Print the agent manual: surface format, components, examples\n" +
 "  herdr-huddle doctor                                     Check the installation\n" +
 "  herdr-huddle mcp                                        Run the MCP server (stdio)\n" +
-"  herdr-huddle hook claude                                Run the AskUserQuestion PreToolUse hook\n\n" +
-"Input: shorthand JSON {title?, components, dataModel?}, an A2UI v1.0 message,\n" +
-"an array of messages, or JSONL. Omit the file to read from stdin. Output is JSON.\n" +
-"Response: {status: answered, action: {name, context}, dataModel, comments?} | shown | rendered | pending | dismissed | closed |\n" +
-"call | functionResult | disabled | invalid (exit 2) | error (exit 3: outside Herdr, or a stale terminal).\n";
+"  herdr-huddle hook claude                                Run the Claude Code hook (AskUserQuestion)\n\n" +
+"Global: --pretty indents the JSON output, which is a single compact line by default.\n" +
+"--timeout takes a positive number of seconds.\n\n" +
+"Short format (ask only):\n" +
+"  {\"title\"?, \"questions\": [{\"question\", \"header\"?, \"multiSelect\"?, \"options\"?: [string | {label, description?}]}]}\n" +
+"  A single question may omit options and becomes a free-text question (Your Answer, Send).\n" +
+"  Several questions need at least two options each. Question texts must be unique.\n" +
+"  Flags: -q|--question TEXT (one per call), -o|--option LABEL (repeat), --multi, --header H.\n" +
+"  -q reads neither a file nor stdin. Several questions go in the JSON form.\n\n" +
+"Input otherwise: shorthand JSON {title?, components, dataModel?}, an A2UI v1.0 message,\n" +
+"an array of messages, or JSONL. Omit the file to read from stdin.\n" +
+"Response: short format {status: answered, surfaceId, answers: {\"<question>\": \"<answer>\"}}; custom surface\n" +
+"{status: answered, action: {name, context, userMessage?}, dataModel?, comments?}. Other statuses: shown | rendered | pending |\n" +
+"dismissed | closed | call | functionResult | disabled | invalid (exit 2) | error (exit 3: outside Herdr, or a stale terminal).\n" +
+"A surface created with sendDataModel: false omits dataModel.\n";
 
 function flag(args: string[], name: string): string | null {
   const i = args.indexOf(name);
@@ -49,8 +62,66 @@ async function input(source: string | undefined): Promise<string> {
   return await new Response(Bun.stdin.stream()).text();
 }
 
+/** Set by the global --pretty flag. Agents read the compact one-line form. */
+let pretty = false;
+
 function print(value: unknown): void {
-  process.stdout.write(JSON.stringify(value, null, 2) + "\n");
+  process.stdout.write(JSON.stringify(value, null, pretty ? 2 : undefined) + "\n");
+}
+
+/** Remove every occurrence of a flag that takes a value, and return the values in order. */
+function flagAll(args: string[], names: string[]): string[] {
+  const values: string[] = [];
+  for (let i = args.findIndex((a) => names.includes(a)); i >= 0; i = args.findIndex((a) => names.includes(a))) {
+    const value = args[i + 1];
+    if (value === undefined) throw new ValidationError([(args[i] ?? names[0]) + " needs a value"]);
+    values.push(value);
+    args.splice(i, 2);
+  }
+  return values;
+}
+
+/** --timeout in seconds. A missing, non-numeric, zero or negative value is invalid. */
+function timeoutSeconds(args: string[], fallback: number): number {
+  const i = args.indexOf("--timeout");
+  if (i < 0) return fallback;
+  const raw = args[i + 1];
+  args.splice(i, 2);
+  const seconds = raw === undefined ? Number.NaN : Number(raw);
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new ValidationError(["--timeout must be a positive number of seconds"]);
+  return seconds;
+}
+
+/** The short format from -q, -o, --multi and --header, or null when -q is absent. */
+function quickFromFlags(args: string[]): JsonObject | null {
+  const questions = flagAll(args, ["-q", "--question"]);
+  const options = flagAll(args, ["-o", "--option"]);
+  const multi = bool(args, "--multi");
+  const header = flag(args, "--header");
+  const [question] = questions;
+  if (question === undefined) {
+    if (options.length || multi || header !== null) throw new ValidationError(["-o, --multi and --header go with -q. Example: herdr-huddle ask -q \"Which database?\" -o MySQL -o Postgres"]);
+    return null;
+  }
+  if (questions.length > 1) throw new ValidationError(["Use one -q per call. For several questions, send {\"questions\": [...]} as JSON."]);
+  if (args.length) throw new ValidationError(["-q cannot be combined with a file or stdin (" + args[0] + "). Use one or the other."]);
+  return { questions: [{ question, ...(header !== null ? { header } : {}), ...(multi ? { multiSelect: true } : {}), ...(options.length ? { options } : {}) }] };
+}
+
+/** A hook must never break the agent's tool call: any failure goes to stderr and the exit code stays 0. */
+async function runHook(args: string[]): Promise<void> {
+  const quiet = (error: unknown): never => {
+    process.stderr.write("herdr-huddle hook: " + (error instanceof Error ? error.message : String(error)) + "\n");
+    process.exit(0);
+  };
+  process.on("uncaughtException", quiet);
+  process.on("unhandledRejection", quiet);
+  try {
+    if (args[0] !== "claude") throw new Error("Supported hook: claude");
+    await runClaudeHook(await new Response(Bun.stdin.stream()).text());
+  } catch (error) {
+    quiet(error);
+  }
 }
 
 function needTerminal(): string {
@@ -64,30 +135,35 @@ function needTerminal(): string {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  pretty = bool(args, "--pretty");
   const command = args.shift() ?? "help";
   switch (command) {
     case "ask":
     case "render":
     case "show": {
+      const title = flag(args, "--title");
+      // Check the flags before anything is written or read.
+      const timeout = command === "ask" ? timeoutSeconds(args, 100) : (flag(args, "--timeout"), 0);
+      const quick = command === "ask" ? quickFromFlags(args) : null;
+      const quickParsed = quick ? quickAsk(quick, "ask-" + newSurfaceId()) : null;
       const terminal = needTerminal();
       if (!isEnabled()) return print({ status: "disabled", surfaceId: null, hint: DISABLED_HINT });
       if ((await terminalState(terminal)) === "missing") {
         print({ status: "error", error: staleTerminalHint(terminal) });
         process.exit(3);
       }
-      const title = flag(args, "--title");
-      const timeout = Number(flag(args, "--timeout") ?? "100");
-      const parsed = parseMessages(await input(args[0]), newSurfaceId);
+      const text = quickParsed ? "" : await input(args[0]);
+      const parsed: AskInput = quickParsed ?? (command === "ask" ? parseAsk(text, newSurfaceId) : parseMessages(text, newSurfaceId));
       const kind = command === "show" ? "info" : command === "ask" ? "ask" : undefined;
-      const shown = await render(parsed.messages, { terminal, title: title ?? parsed.title, source: "cli", agent: process.env.CLAUDECODE ? "Claude Code" : null, kind });
+      const shown = await render(parsed.messages, { terminal, title: title ?? parsed.title, source: "cli", agent: process.env.CLAUDECODE ? "Claude Code" : null, kind, quick: parsed.quick });
       if (command === "show") return print({ status: "shown", surfaceId: shown.surfaceId, updated: shown.updated, hint: "To update the card, use herdr-huddle render with the same surfaceId. To remove it, run herdr-huddle close " + shown.surfaceId });
       if (command === "render") return print({ status: "rendered", surfaceId: shown.surfaceId, updated: shown.updated });
       return print(await wait(terminal, shown.surfaceId, timeout * 1000, false));
     }
     case "wait": {
-      const terminal = needTerminal();
-      const timeout = Number(flag(args, "--timeout") ?? "100");
       const keep = bool(args, "--keep");
+      const timeout = timeoutSeconds(args, 100);
+      const terminal = needTerminal();
       const surfaceId = args[0];
       if (!surfaceId) throw new ValidationError(["Provide a surfaceId: herdr-huddle wait <surfaceId>"]);
       return print(await wait(terminal, surfaceId, timeout * 1000, keep));
@@ -127,10 +203,7 @@ async function main(): Promise<void> {
       return void process.stdout.write(manual.replace(/^---\n[\s\S]*?\n---\n+/, ""));
     }
     case "mcp": return runMcp();
-    case "hook": {
-      if (args[0] !== "claude") throw new ValidationError(["Supported hook: claude"]);
-      return runClaudeHook(await new Response(Bun.stdin.stream()).text());
-    }
+    case "hook": return runHook(args);
     case "version": case "--version": case "-V": return void process.stdout.write(VERSION + "\n");
     default: return void process.stdout.write(HELP);
   }

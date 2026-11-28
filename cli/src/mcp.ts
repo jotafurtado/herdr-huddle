@@ -4,13 +4,19 @@
 import { render, wait, close, newSurfaceId, isEnabled, DISABLED_HINT } from "./bridge.ts";
 import { currentTerminal, terminalState, staleTerminalHint } from "./herdr.ts";
 import { normalize, ValidationError, COMPONENT_NAMES } from "./validate.ts";
+import { quickAsk, type AskInput } from "./ask-user-question.ts";
 import { type JsonObject, type JsonValue, isObject } from "./types.ts";
 import { VERSION } from "./version.ts";
 
 const DEFAULT_WAIT_S = 50;
 
+/** A timeout in seconds from the agent. Anything but a positive number falls back to the default. */
+export const seconds = (value: unknown, fallback = DEFAULT_WAIT_S): number => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback);
+
 const INSTRUCTIONS = "Huddle is a panel in Herdr. When you need a decision, confirmation, or information from the user, " +
   "call huddle_ask. The question appears beside the terminal and returns a structured answer. " +
+  "For a plain question pass questions: [{question, options: [\"A\", \"B\"]}], or omit options for a free-text answer. " +
+  "For anything richer pass a surface. " +
   "Use huddle_show to pin an info card without asking: tables, charts, flow and sequence diagrams, steps, metrics, and code to copy. " +
   "Components (A2UI v1.0 basic catalog): " + COMPONENT_NAMES.join(", ") + ". If huddle_ask returns pending, call huddle_wait with the surfaceId.";
 
@@ -19,11 +25,29 @@ const MESSAGES_SCHEMA = {
   anyOf: [{ type: "object" }, { type: "array", items: { type: "object" } }],
 };
 
+const QUESTIONS_SCHEMA = {
+  description: "The short form: questions to ask. Each is {question, header?, multiSelect?, options?}; an option is a string or {label, description?}. Question texts must be unique.",
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      question: { type: "string" },
+      header: { type: "string", description: "Short label, used as the card title for a single question." },
+      multiSelect: { type: "boolean" },
+      options: { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", properties: { label: { type: "string" }, description: { type: "string" } }, required: ["label"] }] } },
+    },
+    required: ["question"],
+  },
+};
+
 const TOOLS = [
   {
     name: "huddle_ask",
-    description: "Show an A2UI surface beside the agent in Herdr and wait for the user to click a Button with an action.event. Returns {status: answered, action: {name, context}, dataModel, comments?}; comments maps a ChoicePicker id to the comment the user typed under it. If it returns pending, call huddle_wait with the surfaceId.",
-    inputSchema: { type: "object", properties: { surface: MESSAGES_SCHEMA, title: { type: "string", description: "Short title displayed at the top of the card." }, timeoutSeconds: { type: "number", description: "Seconds to wait before returning pending. Defaults to 50." } }, required: ["surface"] },
+    description: "Ask the user beside the agent in Herdr and wait for the answer. Pass exactly one of questions (the short form) or surface (a custom A2UI surface). " +
+      "With questions, returns {status: answered, surfaceId, answers: {\"<question>\": \"<answer>\"}}. A single question may omit options and is then free text; several questions need two options each. " +
+      "With surface, waits for the user to click a Button with an action.event and returns {status: answered, action: {name, context, userMessage?}, dataModel?, comments?}; comments maps a ChoicePicker id to the comment the user typed under it. " +
+      "If it returns pending, call huddle_wait with the surfaceId.",
+    inputSchema: { type: "object", properties: { questions: QUESTIONS_SCHEMA, surface: MESSAGES_SCHEMA, title: { type: "string", description: "Short title displayed at the top of the card." }, timeoutSeconds: { type: "number", description: "Seconds to wait before returning pending. Defaults to 50." } } },
   },
   {
     name: "huddle_render",
@@ -60,27 +84,27 @@ function send(message: JsonObject): void {
 
 const result = (id: Id, value: JsonValue) => send({ jsonrpc: "2.0", id, result: value });
 const failure = (id: Id, code: number, message: string) => send({ jsonrpc: "2.0", id, error: { code, message } });
-const toolText = (value: JsonValue, isError = false): JsonObject => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }], isError });
+export const toolText = (value: JsonValue, isError = false): JsonObject => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], isError });
 
-async function callTool(name: string, args: JsonObject, signal: AbortSignal): Promise<JsonObject> {
+export async function callTool(name: string, args: JsonObject, signal: AbortSignal): Promise<JsonObject> {
   const terminal = currentTerminal();
   if (!terminal) return toolText("This agent is outside Herdr (HC_TERMINAL_ID is unset). Ask in the terminal.", true);
   try {
     if ((name === "huddle_ask" || name === "huddle_render" || name === "huddle_show") && !isEnabled()) return toolText({ status: "disabled", surfaceId: null, hint: DISABLED_HINT });
     if (name === "huddle_ask" || name === "huddle_render" || name === "huddle_show") {
       if ((await terminalState(terminal)) === "missing") return toolText(staleTerminalHint(terminal), true);
-      const { messages, title } = normalize(args.surface ?? null, newSurfaceId);
-      const kind = name === "huddle_show" ? "info" : name === "huddle_ask" ? "ask" : undefined;
-      const shown = await render(messages, { terminal, title: typeof args.title === "string" ? args.title : title, source: "mcp", agent: null, kind });
+      const asks = name === "huddle_ask";
+      if (asks && (args.surface !== undefined) === (args.questions !== undefined)) return toolText("Provide exactly one of questions or surface.", true);
+      const parsed: AskInput = asks && args.questions !== undefined ? quickAsk({ questions: args.questions }, "ask-" + newSurfaceId()) : normalize(args.surface ?? null, newSurfaceId);
+      const kind = name === "huddle_show" ? "info" : asks ? "ask" : undefined;
+      const shown = await render(parsed.messages, { terminal, title: typeof args.title === "string" ? args.title : parsed.title, source: "mcp", agent: null, kind, quick: parsed.quick });
       if (name === "huddle_show") return toolText({ status: "shown", surfaceId: shown.surfaceId });
       if (name === "huddle_render") return toolText({ status: "rendered", surfaceId: shown.surfaceId });
-      const seconds = typeof args.timeoutSeconds === "number" ? args.timeoutSeconds : DEFAULT_WAIT_S;
-      return toolText(await wait(terminal, shown.surfaceId, seconds * 1000, false, signal) as unknown as JsonValue);
+      return toolText(await wait(terminal, shown.surfaceId, seconds(args.timeoutSeconds) * 1000, false, signal) as unknown as JsonValue);
     }
     if (name === "huddle_wait") {
       if (typeof args.surfaceId !== "string") return toolText("surfaceId is required", true);
-      const seconds = typeof args.timeoutSeconds === "number" ? args.timeoutSeconds : DEFAULT_WAIT_S;
-      return toolText(await wait(terminal, args.surfaceId, seconds * 1000, args.keep === true, signal) as unknown as JsonValue);
+      return toolText(await wait(terminal, args.surfaceId, seconds(args.timeoutSeconds) * 1000, args.keep === true, signal) as unknown as JsonValue);
     }
     if (name === "huddle_respond") {
       if (typeof args.surfaceId !== "string" || typeof args.functionCallId !== "string") return toolText("surfaceId and functionCallId are required", true);

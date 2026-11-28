@@ -13,7 +13,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import * as fs from "fs/promises";
 import { theme, props, appHome, readTextFile, writeTextFile, watchFolder, checking, notify, agents, panes, terminals, focused, run, layout, shared, hc, openOverlay, closeOverlay } from "herdr";
-import { Surface, buildAction, callFunction, evaluate, failedChecks, safeUrl, RENDERER_FUNCTIONS } from "./model.js";
+import { Surface, buildAction, callFunction, evaluate, failedChecks, replyBody, safeUrl, RENDERER_FUNCTIONS } from "./model.js";
 import { Controls, prepare, renderSurface, invalidInputs, commentsOf, button, icon } from "./render.js";
 import { EXAMPLES } from "./examples/index.js";
 
@@ -715,7 +715,7 @@ export default class HuddlePanel extends View {
   writeReply(entry, message, cx) {
     if (entry.example) return;
     const dir = this.base + "/" + entry.terminal + "/outbox";
-    const body = JSON.stringify({ surfaceId: entry.surfaceId, createdAt: entry.createdAt, message, dataModel: entry.surface.dataModel });
+    const body = replyBody(entry.surface, entry.surfaceId, entry.createdAt, message);
     cx.spawn(async (cx) => {
       try {
         await fs.mkdir(dir, { recursive: true });
@@ -783,7 +783,7 @@ export default class HuddlePanel extends View {
     cx.notify();
     if (entry.example) return;
     const dir = this.base + "/" + entry.terminal + "/outbox";
-    const body = JSON.stringify({ surfaceId: entry.surfaceId, createdAt: entry.createdAt, message, dataModel: entry.surface.dataModel });
+    const body = replyBody(entry.surface, entry.surfaceId, entry.createdAt, message);
     cx.spawn(async (cx) => {
       try {
         await fs.mkdir(dir, { recursive: true });

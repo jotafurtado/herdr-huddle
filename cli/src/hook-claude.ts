@@ -5,7 +5,7 @@
 // Author: Jota Furtado. MIT license.
 import { render, wait, close, newSurfaceId } from "./bridge.ts";
 import { agentOnScreen, appRunning, currentTerminal, panelReady, panelVisible, readConfig } from "./herdr.ts";
-import { questionsToSurface, readQuestions, answersFrom } from "./ask-user-question.ts";
+import { defaultTitle, questionsToSurface, readQuestions } from "./ask-user-question.ts";
 import { type JsonObject, type JsonValue, isObject } from "./types.ts";
 
 const HOOK_WAIT_MS = 28 * 60 * 1000;
@@ -38,8 +38,7 @@ export async function runClaudeHook(stdin: string): Promise<void> {
   if (questions.length === 0) return;
 
   const surfaceId = "ask-" + newSurfaceId();
-  const title = questions.length === 1 ? (questions[0]?.header ?? "Question") : questions.length + " Questions";
-  await render([questionsToSurface(surfaceId, questions)], { terminal, title, source: "hook", agent: "Claude Code" });
+  await render([questionsToSurface(surfaceId, questions)], { terminal, title: defaultTitle(questions), source: "hook", agent: "Claude Code", quick: questions });
   // With no panel to draw the card (the mod is not installed, the pane did not open, the layout
   // has no huddle block), waiting would hold Claude Code for nothing. Let it ask in the terminal.
   if (!(await panelReady(terminal, PANEL_READY_MS))) { await close(terminal, surfaceId); return; }
@@ -56,8 +55,9 @@ export async function runClaudeHook(stdin: string): Promise<void> {
     output({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "The user dismissed the question in Huddle without answering. Do not repeat the question; continue with what you have or ask it differently." } });
     return;
   }
-  if (result.status !== "answered") return;
-  const answers = answersFrom(questions, result.action.name, result.action.context, result.dataModel, result.comments);
+  // The envelope's quick questions make wait answer with answers keyed by question.
+  if (result.status !== "answered" || !("answers" in result)) return;
+  const answers = result.answers;
   // Leave partial answers to the native prompt so Claude Code can ask for missing answers.
   if (questions.some((q) => !answers[q.question])) return;
   output({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", permissionDecisionReason: "Answered in Huddle.", updatedInput: { ...toolInput, answers } } });

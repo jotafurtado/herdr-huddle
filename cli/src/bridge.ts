@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { type TabVisit, ensurePanel, followShownTab, inboxDir, outboxDir, releasePanel, panelAlive, terminalDir, readConfig, usesLayout } from "./herdr.ts";
 import { surfaceIdOf, validateSurface, ValidationError, SURFACE_ID } from "./validate.ts";
-import { type A2uiMessage, type ActionMessage, type Envelope, type JsonObject, type Reply, type WaitResult, type RendererFunctionResponseMessage, isObject, type JsonValue } from "./types.ts";
+import { answersFrom } from "../../mods/huddle/answers.js";
+import { type A2uiMessage, type ActionMessage, type AnswerAction, type Envelope, type JsonObject, type Question, type Reply, type WaitResult, type RendererFunctionResponseMessage, isObject, type JsonValue } from "./types.ts";
 
 /** Keep some headroom below the mod's 1 MiB file limit. */
 const MAX_ENVELOPE_BYTES = 900 * 1024;
@@ -70,6 +71,8 @@ export interface RenderOptions {
   agent: string | null;
   /** Omit to keep the existing surface kind or default to ask for a new surface. */
   kind?: "ask" | "info";
+  /** The questions of a quick card or an AskUserQuestion surface. wait answers with answers keyed by question. */
+  quick?: Question[];
   /** For messages without their own surfaceId, such as agentFunctionResponse. */
   surfaceId?: string;
 }
@@ -108,6 +111,8 @@ export async function render(messages: A2uiMessage[], options: RenderOptions): P
       return { updated: false, deleted: true };
     }
     const now = Date.now();
+    // An update to a quick card keeps its questions.
+    const quick = options.quick ?? (restart ? undefined : previous?.quick);
     writeEnvelope({
       protocol: "herdr-huddle/1",
       surfaceId,
@@ -116,6 +121,7 @@ export async function render(messages: A2uiMessage[], options: RenderOptions): P
       agent: options.agent,
       source: options.source,
       kind: options.kind ?? (restart ? "ask" : (previous?.kind ?? "ask")),
+      ...(quick ? { quick } : {}),
       ...(pendingCalls.length ? { pendingCalls } : {}),
       createdAt: restart ? now : (previous?.createdAt ?? now),
       updatedAt: now,
@@ -237,14 +243,14 @@ export async function wait(terminal: string, surfaceId: string, timeoutMs: numbe
         return { reply, open: true as const };
       }
       // An info card stays open until the user dismisses it.
-      if (envelope.kind === "info" && reply.message.action.name !== "herdr.dismiss") return { reply };
+      if (envelope.kind === "info" && reply.message.action.name !== "herdr.dismiss") return { reply, quick: undefined };
       if (keep) writeEnvelope({ ...envelope, answeredAt: Date.now() });
       else rmSync(inboxFile(terminal, surfaceId), { force: true });
-      return { reply };
+      return { reply, quick: envelope.quick };
     });
     if (taken && "closed" in taken) return { status: "closed", surfaceId };
     if (taken && "open" in taken) return functionResult(surfaceId, taken.reply);
-    if (taken) return finish(terminal, surfaceId, taken.reply);
+    if (taken) return finish(terminal, surfaceId, taken.reply, taken.quick);
     const left = deadline - Date.now();
     if (left <= 0) return pending();
     // Periodically check whether the user closed the standalone panel.
@@ -264,7 +270,7 @@ function functionResult(surfaceId: string, reply: Reply): WaitResult {
     const call = m.callAgentFunction;
     return {
       status: "call", surfaceId, functionCallId: call.functionCallId,
-      call: { name: call.callFunction["@call"], args: call.callFunction.args ?? {} }, dataModel: reply.dataModel,
+      call: { name: call.callFunction["@call"], args: call.callFunction.args ?? {} }, ...(reply.dataModel !== undefined ? { dataModel: reply.dataModel } : {}),
       hint: "The panel requested " + call.callFunction["@call"] + ". Reply with herdr-huddle respond " + surfaceId + " " + call.functionCallId + " '<JSON value>'. Send updateDataModel first if needed, then run wait again.",
     };
   }
@@ -272,14 +278,21 @@ function functionResult(surfaceId: string, reply: Reply): WaitResult {
   return { status: "functionResult", surfaceId, functionCallId: r.functionCallId, ...(r.error ? { error: r.error } : { value: r.value ?? null }) };
 }
 
-async function finish(terminal: string, surfaceId: string, reply: Reply): Promise<WaitResult> {
+async function finish(terminal: string, surfaceId: string, reply: Reply, quick: Question[] | undefined): Promise<WaitResult> {
   if (!("action" in reply.message)) return functionResult(surfaceId, reply);
   const action = reply.message.action;
   await releasePanel(terminal, openCount(terminal));
   if (action.name === "herdr.dismiss") return { status: "dismissed", surfaceId, reason: "dismiss" };
   if (action.name === "herdr.answerInTerminal") return { status: "dismissed", surfaceId, reason: "answerInTerminal" };
   const comments = commentsFrom(action);
-  return { status: "answered", surfaceId, action, dataModel: reply.dataModel, ...(Object.keys(comments).length ? { comments } : {}) };
+  // A quick card answers with the answers keyed by question. Anything else gets the action itself.
+  if (quick) return { status: "answered", surfaceId, answers: answersFrom(quick, action.name, action.context, reply.dataModel, comments) };
+  return { status: "answered", surfaceId, action: leanAction(action), ...(reply.dataModel !== undefined ? { dataModel: reply.dataModel } : {}), ...(Object.keys(comments).length ? { comments } : {}) };
+}
+
+/** The action without the ids, the timestamp and the metadata, which the agent has no use for. */
+export function leanAction(action: ActionMessage["action"]): AnswerAction {
+  return { name: action.name, context: action.context, ...(typeof action.userMessage === "string" && action.userMessage ? { userMessage: action.userMessage } : {}) };
 }
 
 /** The comments typed under the pickers, keyed by picker id, from the action's metadata. */

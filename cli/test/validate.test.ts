@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { normalize, parseMessages, validateSurface } from "../src/validate.ts";
+import { isQuickInput, normalize, parseMessages, validateSurface, ValidationError } from "../src/validate.ts";
 import type { A2uiMessage } from "../src/types.ts";
 
 const id = () => "fixed";
@@ -64,5 +64,29 @@ describe("validateSurface", () => {
     const base = surface([{ id: "root", component: "Text", text: "x" }]);
     const next: A2uiMessage = { version: "1.0", updateDataModel: { surfaceId: "fixed", path: "/a", value: 1 } };
     expect(validateSurface([...base, next], base.length)).toEqual([]);
+  });
+});
+
+describe("short question format", () => {
+  test("is recognized by questions without components or message keys", () => {
+    expect(isQuickInput({ questions: [{ question: "Q?" }] })).toBe(true);
+    expect(isQuickInput({ title: "T", questions: "oops" })).toBe(true);
+    expect(isQuickInput({ questions: [], components: [] })).toBe(false);
+    expect(isQuickInput({ questions: [], createSurface: { surfaceId: "a" } })).toBe(false);
+    expect(isQuickInput([{ questions: [] }])).toBe(false);
+    expect(isQuickInput(null)).toBe(false);
+    expect(isQuickInput("questions")).toBe(false);
+  });
+
+  test("normalize refuses it with a pointer to ask instead of a confusing message-key error", () => {
+    expect(() => normalize({ questions: [{ question: "Q?" }] }, id)).toThrow(ValidationError);
+    try { normalize({ questions: [{ question: "Q?" }] }, id); } catch (error) {
+      expect((error as ValidationError).problems.join("")).toContain("works only when asking");
+    }
+  });
+
+  test("shorthand with both components and questions stays a surface", () => {
+    const { messages } = normalize({ components: [{ id: "root", component: "Text", text: "hi" }], questions: "kept as data" }, id);
+    expect(messages[0]?.createSurface).toBeDefined();
   });
 });

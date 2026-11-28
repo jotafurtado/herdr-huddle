@@ -87,6 +87,73 @@ describe("bridge", () => {
   });
 });
 
+/** Write the panel's reply with the given action fields, and a data model unless it is left out. */
+const replyWith = (id: string, action: Record<string, unknown>, dataModel?: unknown) => {
+  mkdirSync(outbox, { recursive: true });
+  const body: Record<string, unknown> = { surfaceId: id, createdAt: createdAt(id), message: { version: "1.0", action: { surfaceId: id, sourceComponentId: "b", timestamp: "x", context: {}, ...action } } };
+  if (dataModel !== undefined) body.dataModel = dataModel;
+  writeFileSync(join(outbox, id + "." + Date.now() + Math.floor(Math.random() * 1000) + ".json"), JSON.stringify(body));
+};
+
+describe("answered result", () => {
+  test("carries only name, context and userMessage when there is one", async () => {
+    await render(surface("l1"), opts);
+    replyWith("l1", { name: "go", context: { x: 1 }, userMessage: "ok", metadata: { extensions: { herdr_comments: { q: " note " } } } }, { a: 1 });
+    expect(await wait(T, "l1", 2000, false)).toEqual({ status: "answered", surfaceId: "l1", action: { name: "go", context: { x: 1 }, userMessage: "ok" }, dataModel: { a: 1 }, comments: { q: "note" } });
+    await render(surface("l2"), opts);
+    replyWith("l2", { name: "go", context: {} }, {});
+    const r = await wait(T, "l2", 2000, false);
+    expect(r).toEqual({ status: "answered", surfaceId: "l2", action: { name: "go", context: {} }, dataModel: {} });
+    if (r.status === "answered" && "action" in r) expect(Object.keys(r.action)).toEqual(["name", "context"]);
+  });
+
+  test("leaves dataModel out when the panel did not send it", async () => {
+    await render(surface("l3"), opts);
+    replyWith("l3", { name: "go", context: {} });
+    const r = await wait(T, "l3", 2000, false);
+    expect(r).toEqual({ status: "answered", surfaceId: "l3", action: { name: "go", context: {} } });
+    expect("dataModel" in r).toBe(false);
+    await render(surface("l4"), opts);
+    mkdirSync(outbox, { recursive: true });
+    writeFileSync(join(outbox, "l4." + Date.now() + ".json"), JSON.stringify({ surfaceId: "l4", createdAt: createdAt("l4"), message: { version: "1.0", callAgentFunction: { surfaceId: "l4", functionCallId: "c9", callFunction: { "@call": "x" } } } }));
+    const call = await wait(T, "l4", 2000, false);
+    expect(call.status).toBe("call");
+    expect("dataModel" in call).toBe(false);
+    await close(T, "l4");
+  });
+});
+
+describe("quick cards", () => {
+  const questions = [{ question: "Which database?", options: [{ label: "MySQL" }, { label: "Postgres" }] }];
+
+  test("answer with answers keyed by question, not with the action", async () => {
+    await render(surface("k1"), { ...opts, quick: questions });
+    expect((JSON.parse(readFileSync(join(inbox, "k1.json"), "utf8")) as { quick: unknown }).quick).toEqual(questions);
+    replyWith("k1", { name: "choose", context: { question: 0, label: "Postgres" } }, { answers: [{ selected: [], other: "with replicas" }] });
+    const r = await wait(T, "k1", 2000, false);
+    expect(r).toEqual({ status: "answered", surfaceId: "k1", answers: { "Which database?": "Postgres. Comment: with replicas" } });
+    expect(readdirSync(inbox)).not.toContain("k1.json");
+  });
+
+  test("keep their questions through an update, and a dismissal is not an answer", async () => {
+    await render(surface("k2"), { ...opts, quick: questions });
+    await render([{ version: "1.0", updateDataModel: { surfaceId: "k2", path: "/n", value: 1 } }], opts);
+    expect((JSON.parse(readFileSync(join(inbox, "k2.json"), "utf8")) as { quick: unknown }).quick).toEqual(questions);
+    replyWith("k2", { name: "herdr.dismiss" });
+    expect((await wait(T, "k2", 2000, false)).status).toBe("dismissed");
+    await render(surface("k3"), opts);
+    expect("quick" in (JSON.parse(readFileSync(join(inbox, "k3.json"), "utf8")) as object)).toBe(false);
+    await close(T, "k3");
+  });
+
+  test("a restarted surface drops the old questions", async () => {
+    await render(surface("k4"), { ...opts, quick: questions });
+    await render(surface("k4"), opts);
+    expect("quick" in (JSON.parse(readFileSync(join(inbox, "k4.json"), "utf8")) as object)).toBe(false);
+    await close(T, "k4");
+  });
+});
+
 describe("picker comments", () => {
   test("come from the action metadata, trimmed, without empty ones", () => {
     const action = { name: "ok", surfaceId: "s", sourceComponentId: "b", timestamp: "x", context: {}, metadata: { extensions: { herdr_comments: { q1: " more details ", q2: "  ", q3: 7 } } } };

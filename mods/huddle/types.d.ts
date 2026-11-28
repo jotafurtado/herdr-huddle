@@ -121,6 +121,8 @@ export interface Envelope {
   createdAt?: number;
   updatedAt?: number;
   answeredAt?: number;
+  /** The questions of a quick card or an AskUserQuestion surface. The CLI turns the action into answers from them. */
+  quick?: import("./answers.js").Question[];
   messages?: IncomingMessage[];
 }
 

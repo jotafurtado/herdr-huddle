@@ -64,8 +64,14 @@ export function parseMessages(text: string, fallbackSurfaceId: () => string): { 
   return normalize(parsed, fallbackSurfaceId);
 }
 
+/** The short question format: {title?, questions: [...]}. Only ask takes it. */
+export function isQuickInput(parsed: unknown): parsed is JsonObject {
+  return isObject(parsed as JsonValue) && "questions" in (parsed as JsonObject) && !("components" in (parsed as JsonObject)) && !MESSAGE_KINDS.some((k) => k in (parsed as JsonObject));
+}
+
 export function normalize(parsed: unknown, fallbackSurfaceId: () => string): { messages: A2uiMessage[]; title: string | null } {
   let title: string | null = null;
+  if (isQuickInput(parsed)) throw new ValidationError(["The short format {title?, questions: [...]} works only when asking. Use herdr-huddle ask, or send {components: [...]} here."]);
   // Shorthand { surfaceId?, title?, components, dataModel? } becomes a createSurface message.
   if (isObject(parsed as JsonValue) && Array.isArray((parsed as JsonObject).components) && !MESSAGE_KINDS.some((k) => k in (parsed as JsonObject))) {
     const short = parsed as JsonObject;

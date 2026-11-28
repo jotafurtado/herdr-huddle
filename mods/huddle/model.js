@@ -117,7 +117,8 @@ export class Surface {
     this.components = new Map();
     /** @type {JsonValue} */
     this.dataModel = {};
-    this.sendDataModel = false;
+    /** Whether replies carry the data model. Only an explicit false in createSurface turns it off. */
+    this.sendDataModel = true;
     /** Pending callRendererFunction requests. @type {RendererCall[]} */
     this.rendererCalls = [];
     /** agentFunctionResponse indexed by functionCallId. @type {Map<string, FunctionResponse>} */
@@ -137,7 +138,8 @@ export class Surface {
     if (message.createSurface) {
       const m = message.createSurface;
       if (m.catalogId) this.catalogId = m.catalogId;
-      this.sendDataModel = Boolean(m.sendDataModel);
+      // An absent flag keeps sending: the CLI in the installed plugin reads dataModel from every reply.
+      this.sendDataModel = m.sendDataModel !== false;
       if (m.dataModel && typeof m.dataModel === "object") this.dataModel = clone(m.dataModel);
       if (Array.isArray(m.components)) this.putComponents(m.components);
       return null;
@@ -407,6 +409,16 @@ export function buildAction(surface, componentId, event, ctx) {
   const action = { name: event.name, surfaceId: surface.id, sourceComponentId: componentId, timestamp: new Date().toISOString(), context };
   if (event.userMessage !== undefined) action.userMessage = evalString(event.userMessage, ctx);
   return { version: /** @type {const} */ ("1.0"), action };
+}
+
+/**
+ * The JSON text of an outbox file. A surface created with sendDataModel: false
+ * leaves the dataModel key out.
+ * @param {Surface} surface @param {string} surfaceId @param {number} createdAt @param {unknown} message
+ * @returns {string}
+ */
+export function replyBody(surface, surfaceId, createdAt, message) {
+  return JSON.stringify({ surfaceId, createdAt, message, ...(surface.sendDataModel ? { dataModel: surface.dataModel } : {}) });
 }
 
 /**

@@ -11,7 +11,8 @@
     ],
     "skipLibCheck": true,
     "noUncheckedIndexedAccess": true,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    "allowJs": true
   },
   "include": [
     "src/**/*.ts",

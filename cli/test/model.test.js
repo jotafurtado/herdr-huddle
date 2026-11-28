@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surface, interpolate, expandChildren, evalString, callFunction, failedChecks, buildAction, setAt, getAt, safeUrl, formatNumber } from "../../mods/huddle/model.js";
+import { Surface, replyBody, interpolate, expandChildren, evalString, callFunction, failedChecks, buildAction, setAt, getAt, safeUrl, formatNumber } from "../../mods/huddle/model.js";
 
 const surface = () => {
   const s = new Surface("x");
@@ -67,5 +67,25 @@ describe("model", () => {
     // With no opener in the context, as in an agent's callRendererFunction, nothing opens.
     callFunction("openUrl", { url: "https://a2ui.org" }, { surface: surface(), base: "/" });
     expect(opened).toEqual(["https://a2ui.org"]);
+  });
+
+  test("sendDataModel: absent means true, only an explicit false turns it off", () => {
+    const create = (extra) => { const s = new Surface("y"); s.apply({ version: "1.0", createSurface: { surfaceId: "y", components: [{ id: "root", component: "Text", text: "hi" }], dataModel: { n: 1 }, ...extra } }); return s; };
+    expect(new Surface("y").sendDataModel).toBe(true);
+    expect(create({}).sendDataModel).toBe(true);
+    expect(create({ sendDataModel: true }).sendDataModel).toBe(true);
+    expect(create({ sendDataModel: false }).sendDataModel).toBe(false);
+    // Only false counts: other falsy values keep sending.
+    for (const value of [0, null, ""]) expect(create({ sendDataModel: value }).sendDataModel).toBe(true);
+  });
+
+  test("the outbox body carries the data model unless sendDataModel is false", () => {
+    const message = { version: "1.0", action: { name: "ok" } };
+    const body = (extra) => { const s = new Surface("y"); s.apply({ version: "1.0", createSurface: { surfaceId: "y", components: [], dataModel: { n: 1 }, ...extra } }); return JSON.parse(replyBody(s, "y", 42, message)); };
+    expect(body({})).toEqual({ surfaceId: "y", createdAt: 42, message, dataModel: { n: 1 } });
+    expect(body({ sendDataModel: true }).dataModel).toEqual({ n: 1 });
+    const withheld = body({ sendDataModel: false });
+    expect("dataModel" in withheld).toBe(false);
+    expect(withheld).toEqual({ surfaceId: "y", createdAt: 42, message });
   });
 });

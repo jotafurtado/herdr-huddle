@@ -1,6 +1,10 @@
 // A2UI v1.0 protocol types for the CLI and envelope types shared with the mod.
 // Author: Jota Furtado. MIT license.
 
+import type { Question } from "../../mods/huddle/answers.js";
+
+export type { Question };
+
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
 
@@ -38,6 +42,8 @@ export interface Envelope {
   answeredAt?: number;
   /** An ask surface waits for a user action and counts as pending. An info surface stays until the user or agent closes it. */
   kind?: "ask" | "info" | "comment";
+  /** The questions of a quick card or an AskUserQuestion surface. wait turns the user's action into answers from them. */
+  quick?: Question[];
   /** callAgentFunction requests delivered to the agent and still awaiting agentFunctionResponse. */
   pendingCalls?: string[];
   messages: A2uiMessage[];
@@ -59,14 +65,19 @@ export interface Reply {
   surfaceId: string;
   createdAt: number;
   message: ActionMessage | CallAgentFunctionMessage | RendererFunctionResponseMessage;
-  dataModel: JsonValue;
+  /** Absent when the surface was created with sendDataModel: false. */
+  dataModel?: JsonValue;
 }
 
+/** The part of the user's action an agent needs. The ids and the timestamp stay in the outbox. */
+export interface AnswerAction { name: string; context: JsonObject; userMessage?: string }
+
 export type WaitResult =
-  | { status: "answered"; surfaceId: string; action: ActionMessage["action"]; dataModel: JsonValue; comments?: Record<string, string> }
+  | { status: "answered"; surfaceId: string; action: AnswerAction; dataModel?: JsonValue; comments?: Record<string, string> }
+  | { status: "answered"; surfaceId: string; answers: Record<string, string> }
   | { status: "dismissed"; surfaceId: string; reason: "dismiss" | "answerInTerminal" }
   | { status: "pending"; surfaceId: string; hint: string }
-  | { status: "call"; surfaceId: string; functionCallId: string; call: { name: string; args: JsonObject }; dataModel: JsonValue; hint: string }
+  | { status: "call"; surfaceId: string; functionCallId: string; call: { name: string; args: JsonObject }; dataModel?: JsonValue; hint: string }
   | { status: "functionResult"; surfaceId: string; functionCallId: string; value?: JsonValue; error?: { code: string; message: string } }
   | { status: "closed"; surfaceId: string }
   | { status: "disabled"; surfaceId: string | null; hint: string };
