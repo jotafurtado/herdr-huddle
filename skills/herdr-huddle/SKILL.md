@@ -5,80 +5,88 @@ description: Ask the user questions and show information (tables, charts, diagra
 
 # Using Huddle
 
-Huddle is a panel to the right of your terminal inside Herdr. It does three things:
+Huddle is a panel next to your terminal inside Herdr. It does three things:
 
-- **Ask** (`herdr-huddle ask`): a question becomes a card. The user clicks or fills it in, and you
-  get the action back as JSON. That is faster for them than reading a paragraph and typing an answer.
-- **Show** (`herdr-huddle show`): an info card with a table, metrics, a chart, a diagram, steps or
-  code to copy. It does not block you.
-- **Comments**: the user selects text in your terminal and sends you a comment that quotes it.
+- **Ask** (`herdr-huddle ask`): a question becomes a card. The user clicks or types, and you get the answer as JSON.
+- **Show** (`herdr-huddle show`): an info card with a table, metrics, a chart, a diagram, steps or code to copy. It does not block you.
+- **Comments**: the user selects text in your terminal and sends you a comment that quotes it. Treat it as feedback on that part of your answer.
 
 Check first: `echo $HC_TERMINAL_ID` must print a value. Without it, ask in the terminal.
 
 Write the card text (titles, questions, options, buttons) in the language you are using with the user.
 
-## When to Use It
-
-- Choosing between paths ("which approach?", "which database?").
-- Confirming before acting ("can I run the migration?").
-- Collecting data (names, amounts, dates, several options at once).
-- Showing a result that reads better as structure than as terminal text: a table, key numbers,
-  a chart, a flow or a sequence, the progress of a long task, a command or prompt to copy.
-  See "Showing Information Without Asking".
-
-In Claude Code, the AskUserQuestion tool already lands in this panel through the plugin's hook.
-Use the CLI when you need more than multiple choice: fields, dates, sliders, several steps.
-
 ## How to Ask
+
+Start with the short format. It covers a choice, a multiple choice and a free-text answer:
+
+```sh
+herdr-huddle ask -q "Which database should the service use?" -o MySQL -o PostgreSQL
+herdr-huddle ask -q "Which environments?" -o Staging -o Production --multi
+herdr-huddle ask -q "What should the branch be called?"
+```
+
+`-o` repeats, `--header H` sets the title, and a question without `-o` is free text. For several questions, send JSON (each one needs two options or more, and the question texts must be unique):
 
 ```sh
 herdr-huddle ask <<'JSON'
-{
-  "title": "Staging Deploy",
-  "components": [
-    {"id": "root", "component": "Column", "children": ["q", "env", "notes", "actions"]},
-    {"id": "q", "component": "Text", "text": "Where should I deploy the **feature/login** branch?"},
-    {"id": "env", "component": "ChoicePicker", "displayStyle": "chips",
-     "options": [{"label": "Staging", "value": "staging"}, {"label": "Production", "value": "prod"}],
-     "value": {"@path": "/env"}},
-    {"id": "notes", "component": "TextField", "label": "Notes", "variant": "longText", "value": {"@path": "/notes"}},
-    {"id": "cancelText", "component": "Text", "text": "Cancel"},
-    {"id": "cancel", "component": "Button", "child": "cancelText", "action": {"event": {"name": "cancel"}}},
-    {"id": "okText", "component": "Text", "text": "Confirm Deploy"},
-    {"id": "ok", "component": "Button", "variant": "primary", "child": "okText",
-     "action": {"event": {"name": "confirm", "context": {"env": {"@path": "/env"}, "notes": {"@path": "/notes"}}}}},
-    {"id": "actions", "component": "Row", "justify": "end", "children": ["cancel", "ok"]}
-  ],
-  "dataModel": {"env": ["staging"], "notes": ""}
-}
+{"title": "Deploy", "questions": [
+  {"question": "Where to deploy?", "options": ["Staging", {"label": "Production", "description": "Needs a release tag"}]},
+  {"question": "Which checks?", "multiSelect": true, "options": ["Unit", "E2E", "Lint"]}
+]}
 JSON
 ```
 
-Run it with a shell timeout of at least 120 s. The CLI waits 100 s (`--timeout S` changes that).
+Use a full surface (below) only when you need fields, dates, sliders, validation, several steps or a layout of your own.
+
+Run `ask` with a shell timeout of at least 120 s: it waits 100 s (`--timeout S` changes that). MCP: `huddle_ask` takes `questions` or `surface`.
+
+In Claude Code, AskUserQuestion already lands in the panel through the plugin's hook, and so do permission requests and plans. The hook owns those cards: you cannot change, answer or close them.
 
 ## What Comes Back
 
+Short format:
+
 ```json
-{"status": "answered", "surfaceId": "s1a2b3", "action": {"name": "confirm", "context": {"env": ["prod"], "notes": ""}}, "dataModel": {"env": ["prod"], "notes": ""}}
+{"status":"answered","surfaceId":"ask-s1a2","answers":{"Where to deploy?":"Production","Which checks?":"Unit, Lint"}}
 ```
 
-- `answered`: read `action.name` (which button) and `action.context`. `dataModel` holds the whole form.
-- `pending`: the user has not answered yet. Run `herdr-huddle wait <surfaceId>` again. Do not ask again.
-- `call`: the panel asked you for a function (see "Functions Between You and the Panel").
+Several choices are joined by commas. A comment the user added follows the choice (`Production. Comment: after 6 pm`).
+
+Full surface:
+
+```json
+{"status":"answered","surfaceId":"s1a2b3","action":{"name":"confirm","context":{"env":["prod"]}},"dataModel":{"env":["prod"]},"comments":{"env":"after 6 pm"}}
+```
+
+`action.name` is the button, `action.context` its resolved context, `dataModel` the whole form (left out when the surface sets `sendDataModel: false`), `comments` the text typed under each ChoicePicker, keyed by picker id.
+
+Other statuses:
+
+- `pending`: the user has not answered yet. Do not ask again. Run `herdr-huddle detach <surfaceId>` and end your turn: the answer reaches you as a message that starts with `[Huddle]`. To keep waiting instead, run `herdr-huddle wait <surfaceId>`.
+- `asked` (from `ask --async`) and `detached`: the question stays in the panel and you are not waiting. End your turn. Do not poll or ask it again.
 - `dismissed`: the user closed the card (`reason: "dismiss"`) or chose to answer in the terminal (`reason: "answerInTerminal"`). Do not repeat the question in the panel; go on with what you have, or ask in the terminal when the reason says so.
-- `closed`: the card was removed (by you or another process) before an answer.
+- `call`: the panel asked you for a function (see below).
+- `closed`: the card was removed before an answer.
 - `disabled`: the user turned Huddle off. Ask in the terminal and do not try the panel again in this task.
-- `invalid` (exit 2): the `problems` list says what to fix. Fix it and send again.
-- `error` (exit 3): Huddle cannot reach your terminal, because you are outside Herdr or `HC_TERMINAL_ID`
-  names a terminal that is gone. Nothing was shown. Tell the user and continue in the terminal.
+- `invalid` (exit 2): `problems` says what to fix. Fix it and send again.
+- `error` (exit 3): Huddle cannot reach your terminal (you are outside Herdr, or `HC_TERMINAL_ID` names a terminal that is gone). Nothing was shown. Tell the user and continue in the terminal.
+
+Output is one compact JSON line. Add `--pretty` to read it indented.
+
+## When the Answer Can Wait
+
+Use `herdr-huddle ask ... --async` when you can do nothing more until the answer (MCP: `async: true`). It returns `{status: "asked"}` at once. End your turn. The answer arrives in your terminal later as a message:
+
+- `[Huddle] Answer to "<title>" (<surfaceId>): {"answers": {...}}` for the short format, or `{"action": ..., "context": ..., "comments"?, "dataModel"?}` for a full surface.
+- `[Huddle] The user dismissed "<title>" (<surfaceId>) without answering. Do not ask it again; continue with what you have.`
+
+Read it as the user's answer to that question and continue the task. Do not wait for it with a loop.
+
+`herdr-huddle history [--limit N] [--all]` lists the answers the user gave, newest first (this terminal only, `--all` for every one). Use it to recover an answer you lost from context. Answers are plain text: do not ask for secrets in Huddle.
 
 ## Showing Information Without Asking
 
-Status, progress, tables, charts and flows also go to the panel, with `herdr-huddle show`
-(MCP: `huddle_show`). It does not block: it returns the surfaceId right away. The card stays until the
-user closes it or you run `herdr-huddle close <id>`. Do not run `wait` on an info card: show it, sum it up
-in one line in the terminal, and carry on or end your turn. Closing it brings back nothing you need. To update
-it (a deploy's progress, for example), send `updateDataModel` with the same surfaceId through `herdr-huddle render`: only what changed.
+Status, progress, tables, charts and flows go to the panel with `herdr-huddle show` (MCP: `huddle_show`). It returns the surfaceId right away. The card stays until the user closes it or you run `herdr-huddle close <id>`. Do not `wait` on an info card: show it, sum it up in one line in the terminal, and carry on or end your turn. To update it (a deploy's progress, for example), send `updateDataModel` with the same surfaceId through `herdr-huddle render`: only what changed.
 
 ```sh
 herdr-huddle show <<'JSON'
@@ -91,11 +99,30 @@ herdr-huddle show <<'JSON'
 JSON
 ```
 
-## The Herdr Catalog
+## Full Surfaces
 
-Besides the basic catalog, the panel has its own catalog (`docs/spec/herdr_catalog.json`). The short form
-picks it on its own when the surface uses one of these components. Prefer them to building a table or a flow
-out of Rows and Columns: they read better and cost fewer tokens.
+A surface is a list of components. One must have `id: "root"`, and children are referenced by id. This one asks for an environment and notes:
+
+```sh
+herdr-huddle ask <<'JSON'
+{"title": "Staging Deploy", "components": [
+  {"id": "root", "component": "Column", "children": ["q", "env", "notes", "actions"]},
+  {"id": "q", "component": "Text", "text": "Where should I deploy the **feature/login** branch?"},
+  {"id": "env", "component": "ChoicePicker", "displayStyle": "chips",
+   "options": [{"label": "Staging", "value": "staging"}, {"label": "Production", "value": "prod"}],
+   "value": {"@path": "/env"}},
+  {"id": "notes", "component": "TextField", "label": "Notes", "variant": "longText", "value": {"@path": "/notes"}},
+  {"id": "okText", "component": "Text", "text": "Confirm Deploy"},
+  {"id": "ok", "component": "Button", "variant": "primary", "child": "okText",
+   "action": {"event": {"name": "confirm", "context": {"env": {"@path": "/env"}, "notes": {"@path": "/notes"}}}}},
+  {"id": "actions", "component": "Row", "justify": "end", "children": ["ok"]}
+], "dataModel": {"env": ["staging"], "notes": ""}}
+JSON
+```
+
+### The Herdr Catalog
+
+Besides the basic catalog, the panel has its own (`docs/spec/herdr_catalog.json`). The surface picks it on its own when it uses one of these components. Prefer them to building a table or a flow out of Rows and Columns.
 
 | Component | Properties |
 |---|---|
@@ -106,29 +133,9 @@ out of Rows and Columns: they read better and cost fewer tokens.
 | Steps | steps [{label, status: done, active, pending or failed, detail}] |
 | Metric | label, value, unit, delta, tone |
 
-Send compact JSON, without indentation: the same surface costs about 40% fewer tokens.
+Send compact JSON, without indentation.
 
-## Functions Between You and the Panel
-
-- **The panel asks you:** a Button with `"action": {"functionCall": {"@call": "listBranches", "args": {...}}}`
-  naming a function the panel does not have. `wait` returns `{"status": "call", "functionCallId", "call": {name, args}}`.
-  Do the work, update the screen with `updateDataModel` if you like, and answer with
-  `herdr-huddle respond <surfaceId> <functionCallId> '<JSON value>'` (or `--error "reason"`). Then run `wait` again.
-  ChoicePicker `options` are a fixed list in the component, with no `@path`: to change the options,
-  send `updateComponents` with the ChoicePicker rewritten.
-- **You ask the panel:** the `callRendererFunction` message (for example, `formatDate` in the user's time zone and locale).
-  `wait` returns `{"status": "functionResult", "value"}`. `openUrl` does not work this way: put it on a
-  Button action. It opens only `http`, `https` and `mailto` links, when the user clicks.
-
-## Comments From the User
-
-The user can select text in your terminal and click "Comment in Huddle". The comment reaches
-you as a regular message that quotes the selected text, and several comments can arrive together as a numbered list.
-Treat them as feedback on those parts of your answer.
-
-## Components (A2UI v1.0 Basic Catalog)
-
-Every component has an `id` and a `component`. One of them must have `id: "root"`. Children are referenced by id.
+### Basic Catalog (A2UI v1.0)
 
 | Component | Properties |
 |---|---|
@@ -157,12 +164,18 @@ Every component has an `id` and a `component`. One of them must have `id: "root"
 
 `herdr-huddle catalog` lists what the panel accepts. The official schema is at https://a2ui.org/specification/v1.0-a2ui/.
 
+### Functions Between You and the Panel
+
+- **The panel asks you:** a Button with `"action": {"functionCall": {"@call": "listBranches", "args": {...}}}` naming a function the panel does not have. `wait` returns `{"status": "call", "functionCallId", "call": {name, args}}`. Do the work, update the screen with `updateDataModel` if you like, and answer with `herdr-huddle respond <surfaceId> <functionCallId> '<JSON value>'` (or `--error "reason"`). Then run `wait` again. This needs you to wait: a question you detached cannot call functions. ChoicePicker `options` are a fixed list: to change them, send `updateComponents` with the ChoicePicker rewritten.
+- **You ask the panel:** the `callRendererFunction` message (for example, `formatDate` in the user's time zone and locale). `wait` returns `{"status": "functionResult", "value"}`. `openUrl` does not work this way: put it on a Button action. It opens only `http`, `https` and `mailto` links, when the user clicks.
+
 ## Good Practice
 
 - One short question per card. Titles in Title Case: "Confirm Deploy", "Pick a Database".
 - Button labels name the action: "Run Migration", not "OK".
 - Say in one sentence what each choice will do.
 - Number every question: "Q1 - Database", "Q2 - Deploy Window", in the question text or the picker label. In an interview that spans several cards, keep counting from the previous card (Q10, Q11...), so the person can refer to any question by number.
-- The panel puts a comment box under every ChoicePicker on a question card. The person can pick an option and add details, or skip the options and write another answer. A picker with a comment counts as answered, so its `required` check does not block the send. Comments come back in the answer as `comments`, keyed by the picker's id: `{"status": "answered", "action": {...}, "dataModel": {...}, "comments": {"q3": "only on weekdays"}}` (also in `action.metadata.extensions.herdr_comments`). Read them with the picker's value. Do not add an "Other" option, a free-text field per question or a general notes field for this. For a closed list where comments make no sense, turn the box off with `"@metadata": {"extensions": {"herdr_comment": false}}`.
+- The panel puts a comment box under every ChoicePicker on a question card. The person can pick an option and add details, or skip the options and write another answer. A picker with a comment counts as answered, so its `required` check does not block the send. Do not add an "Other" option, a free-text field per question or a general notes field for this. For a closed list where comments make no sense, turn the box off with `"@metadata": {"extensions": {"herdr_comment": false}}`.
+- To keep a button off the number keys, because it does something lasting, give it `"@metadata": {"extensions": {"herdr_key": false}}`. It gets no number and only a click presses it.
 - To update an open card (progress, next step), send `updateDataModel` or `updateComponents` with the same surfaceId through `herdr-huddle render`.
 - After the answer, the card goes away on its own. `herdr-huddle close <id>` removes a card you no longer need.
