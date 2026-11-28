@@ -3,10 +3,11 @@
 // Author: Jota Furtado. MIT license.
 import { join } from "node:path";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
-import { type TabVisit, ensurePanel, followShownTab, inboxDir, outboxDir, releasePanel, panelAlive, terminalDir, readConfig, usesLayout } from "./herdr.ts";
+import { type TabVisit, dataDir, ensurePanel, followShownTab, inboxDir, outboxDir, releasePanel, panelAlive, terminalDir, readConfig, usesLayout } from "./herdr.ts";
+import { autoGc } from "./gc.ts";
 import { surfaceIdOf, validateSurface, ValidationError, SURFACE_ID } from "./validate.ts";
 import { answersFrom } from "../../mods/huddle/answers.js";
-import { type A2uiMessage, type ActionMessage, type AnswerAction, type Envelope, type JsonObject, type Question, type Reply, type WaitResult, type RendererFunctionResponseMessage, isObject, type JsonValue } from "./types.ts";
+import { type A2uiMessage, type ActionMessage, type AnswerAction, type AskedResult, type Envelope, type JsonObject, type Question, type Reply, type WaitResult, type RendererFunctionResponseMessage, isObject, type JsonValue } from "./types.ts";
 
 /** Keep some headroom below the mod's 1 MiB file limit. */
 const MAX_ENVELOPE_BYTES = 900 * 1024;
@@ -35,6 +36,8 @@ export async function withLock<T>(terminal: string, body: () => Promise<T>): Pro
       break;
     } catch {
       try { if (Date.now() - statSync(dir).mtimeMs > LOCK_STALE_MS) rmSync(dir, { recursive: true, force: true }); } catch { /* Already released */ }
+      // The cleanup may have removed this empty terminal folder just after it was made.
+      mkdirSync(terminalDir(terminal), { recursive: true });
       if (attempt > 200) throw new Error("Could not acquire the lock for " + dir);
       await Bun.sleep(50);
     }
@@ -73,6 +76,8 @@ export interface RenderOptions {
   kind?: "ask" | "info";
   /** The questions of a quick card or an AskUserQuestion surface. wait answers with answers keyed by question. */
   quick?: Question[];
+  /** The agent will not wait: the mod sends the answer to its terminal. Only an ask surface takes it. */
+  deliver?: boolean;
   /** For messages without their own surfaceId, such as agentFunctionResponse. */
   surfaceId?: string;
 }
@@ -87,6 +92,8 @@ export async function render(messages: A2uiMessage[], options: RenderOptions): P
   if (ids.size !== 1) throw new ValidationError([ids.size === 0 ? "No message includes a surfaceId." : "Messages refer to multiple surfaces: " + [...ids].join(", ") + ". Send one surface at a time."]);
   const surfaceId = [...ids][0] as string;
   checkId(surfaceId);
+  // At most once an hour, with nothing but synchronous file operations that never throw.
+  autoGc(dataDir(), Date.now(), options.terminal);
   const outcome = await withLock(options.terminal, async () => {
     pruneClosedInfo(options.terminal);
     const creates = messages.some((m) => "createSurface" in m);
@@ -113,6 +120,9 @@ export async function render(messages: A2uiMessage[], options: RenderOptions): P
     const now = Date.now();
     // An update to a quick card keeps its questions.
     const quick = options.quick ?? (restart ? undefined : previous?.quick);
+    const kind = options.kind ?? (restart ? "ask" : (previous?.kind ?? "ask"));
+    // An update keeps the detached state. An info card never gets it.
+    const deliver = kind === "ask" && (options.deliver === true || (!restart && previous?.deliver === "terminal"));
     writeEnvelope({
       protocol: "herdr-huddle/1",
       surfaceId,
@@ -120,8 +130,9 @@ export async function render(messages: A2uiMessage[], options: RenderOptions): P
       title: options.title ?? previous?.title ?? null,
       agent: options.agent,
       source: options.source,
-      kind: options.kind ?? (restart ? "ask" : (previous?.kind ?? "ask")),
+      kind,
       ...(quick ? { quick } : {}),
+      ...(deliver ? { deliver: "terminal" as const } : {}),
       ...(pendingCalls.length ? { pendingCalls } : {}),
       createdAt: restart ? now : (previous?.createdAt ?? now),
       updatedAt: now,
@@ -225,7 +236,10 @@ export async function wait(terminal: string, surfaceId: string, timeoutMs: numbe
   let lastPanelCheck = Date.now();
   let lastTabCheck = 0;
   const visit: TabVisit = { tab: undefined, handled: false };
-  const pending = (): WaitResult => ({ status: "pending", surfaceId, hint: "No answer yet. To keep waiting, run herdr-huddle wait " + surfaceId });
+  const pending = (): WaitResult => ({
+    status: "pending", surfaceId,
+    hint: "No answer yet. To keep waiting, run herdr-huddle wait " + surfaceId + ". To stop waiting, run herdr-huddle detach " + surfaceId + " and end your turn: the answer will reach this terminal as a message starting with [Huddle].",
+  });
   for (;;) {
     if (signal?.aborted) return pending();
     if (!isEnabled()) {
@@ -235,20 +249,12 @@ export async function wait(terminal: string, surfaceId: string, timeoutMs: numbe
     const taken = await withLock(terminal, async () => {
       const envelope = readEnvelope(terminal, surfaceId);
       if (!envelope) return { closed: true as const };
-      const reply = takeReply(terminal, surfaceId, envelope.createdAt);
-      if (!reply) return null;
-      // A function call leaves the surface open.
-      if (!("action" in reply.message)) {
-        if ("callAgentFunction" in reply.message) writeEnvelope({ ...envelope, pendingCalls: [...(envelope.pendingCalls ?? []), reply.message.callAgentFunction.functionCallId] });
-        return { reply, open: true as const };
-      }
-      // An info card stays open until the user dismisses it.
-      if (envelope.kind === "info" && reply.message.action.name !== "herdr.dismiss") return { reply, quick: undefined };
-      if (keep) writeEnvelope({ ...envelope, answeredAt: Date.now() });
-      else rmSync(inboxFile(terminal, surfaceId), { force: true });
-      return { reply, quick: envelope.quick };
+      // Once detached, the mod owns the answer. Taking it here would lose it or send it twice.
+      if (envelope.deliver === "terminal") return { detached: true as const };
+      return takeUnderLock(terminal, envelope, keep);
     });
     if (taken && "closed" in taken) return { status: "closed", surfaceId };
+    if (taken && "detached" in taken) return detachedResult(surfaceId);
     if (taken && "open" in taken) return functionResult(surfaceId, taken.reply);
     if (taken) return finish(terminal, surfaceId, taken.reply, taken.quick);
     const left = deadline - Date.now();
@@ -262,6 +268,61 @@ export async function wait(terminal: string, surfaceId: string, timeoutMs: numbe
     if (Date.now() - lastTabCheck > 1500) { lastTabCheck = Date.now(); await followShownTab(terminal, visit); }
     await waitForChange(outboxDir(terminal), Math.min(left, 1500), signal);
   }
+}
+
+/** The reply taken under the lock: a function message that leaves the surface open, or an action to finish with. */
+type Taken = { reply: Reply; open: true } | { reply: Reply; quick: Question[] | undefined };
+
+/**
+ * Take this generation's reply and leave the surface as wait does. Call it under the terminal's lock.
+ * Null when the user has not answered yet.
+ */
+function takeUnderLock(terminal: string, envelope: Envelope, keep: boolean): Taken | null {
+  const surfaceId = envelope.surfaceId;
+  const reply = takeReply(terminal, surfaceId, envelope.createdAt);
+  if (!reply) return null;
+  // A function call leaves the surface open.
+  if (!("action" in reply.message)) {
+    if ("callAgentFunction" in reply.message) writeEnvelope({ ...envelope, pendingCalls: [...(envelope.pendingCalls ?? []), reply.message.callAgentFunction.functionCallId] });
+    return { reply, open: true };
+  }
+  // An info card stays open until the user dismisses it.
+  if (envelope.kind === "info" && reply.message.action.name !== "herdr.dismiss") return { reply, quick: undefined };
+  if (keep) writeEnvelope({ ...envelope, answeredAt: Date.now() });
+  else rmSync(inboxFile(terminal, surfaceId), { force: true });
+  return { reply, quick: envelope.quick };
+}
+
+/** What the agent is told once its question no longer blocks it. */
+export const DETACHED_HINT = "The question stays in the panel. End your turn now: the answer will reach this terminal as a message starting with [Huddle]. Do not poll or ask it again.";
+
+export const detachedResult = (surfaceId: string): WaitResult => ({ status: "detached", surfaceId, hint: DETACHED_HINT });
+
+/** The result of ask --async: the card is in the panel and the agent does not wait. */
+export const askedResult = (surfaceId: string): AskedResult => ({ status: "asked", surfaceId, hint: DETACHED_HINT });
+
+/**
+ * Stop waiting for a question and let the mod send the answer to this terminal. Under the terminal's
+ * lock, so an answer clicked a moment ago is returned here, as wait would, and not lost.
+ */
+export async function detach(terminal: string, surfaceId: string): Promise<WaitResult> {
+  checkId(surfaceId);
+  if (!isEnabled()) return { status: "disabled", surfaceId, hint: DISABLED_HINT };
+  const taken = await withLock(terminal, async () => {
+    const envelope = readEnvelope(terminal, surfaceId);
+    if (!envelope) return { closed: true as const };
+    if (envelope.deliver === "terminal") return { detached: true as const };
+    if ((envelope.kind ?? "ask") !== "ask") throw new ValidationError(["Surface \"" + surfaceId + "\" is not a question. Only a question can be detached."]);
+    if (envelope.answeredAt !== undefined) return { closed: true as const };
+    const answered = takeUnderLock(terminal, envelope, false);
+    if (answered) return answered;
+    writeEnvelope({ ...envelope, deliver: "terminal", updatedAt: Date.now() });
+    return { detached: true as const };
+  });
+  if ("closed" in taken) return { status: "closed", surfaceId };
+  if ("detached" in taken) return detachedResult(surfaceId);
+  if ("open" in taken) return functionResult(surfaceId, taken.reply);
+  return finish(terminal, surfaceId, taken.reply, taken.quick);
 }
 
 function functionResult(surfaceId: string, reply: Reply): WaitResult {

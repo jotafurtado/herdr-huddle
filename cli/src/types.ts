@@ -44,6 +44,8 @@ export interface Envelope {
   kind?: "ask" | "info" | "comment";
   /** The questions of a quick card or an AskUserQuestion surface. wait turns the user's action into answers from them. */
   quick?: Question[];
+  /** The agent ended its turn. The mod sends the answer to the agent's terminal as a message and wait no longer consumes it. */
+  deliver?: "terminal";
   /** callAgentFunction requests delivered to the agent and still awaiting agentFunctionResponse. */
   pendingCalls?: string[];
   messages: A2uiMessage[];
@@ -80,7 +82,11 @@ export type WaitResult =
   | { status: "call"; surfaceId: string; functionCallId: string; call: { name: string; args: JsonObject }; dataModel?: JsonValue; hint: string }
   | { status: "functionResult"; surfaceId: string; functionCallId: string; value?: JsonValue; error?: { code: string; message: string } }
   | { status: "closed"; surfaceId: string }
+  | { status: "detached"; surfaceId: string; hint: string }
   | { status: "disabled"; surfaceId: string | null; hint: string };
 
-export const isObject = (value: unknown): value is JsonObject =>
+/** What ask --async returns: the question is in the panel and the answer comes to the terminal as a message. */
+export interface AskedResult { status: "asked"; surfaceId: string; hint: string }
+
+export const isObject =(value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);

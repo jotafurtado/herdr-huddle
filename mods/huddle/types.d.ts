@@ -94,6 +94,10 @@ export interface Entry {
   sentAs?: string;
   sending?: boolean;
   waitingCall?: string | null;
+  /** The questions of a quick card or an AskUserQuestion surface, from the envelope. */
+  quick?: import("./answers.js").Question[];
+  /** The agent detached: the mod sends the answer to its terminal. */
+  deliver?: boolean;
 }
 
 /** The panel operations the renderer requests. */
@@ -123,6 +127,8 @@ export interface Envelope {
   answeredAt?: number;
   /** The questions of a quick card or an AskUserQuestion surface. The CLI turns the action into answers from them. */
   quick?: import("./answers.js").Question[];
+  /** The agent ended its turn: the mod sends the answer to its terminal instead of leaving it for wait. */
+  deliver?: string;
   messages?: IncomingMessage[];
 }
 

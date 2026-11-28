@@ -8,6 +8,11 @@
 //                      and restores the sidebar after the answer.
 // props { example }    displays mods/huddle/examples/<example>.json without writing files
 //
+// A question the agent detached from (envelope.deliver === "terminal") is answered by whichever
+// copy sees the reply in the outbox: it sends the answer to the agent's terminal with hc send. The
+// delivery follows the files, not the click, so it also runs after a reload and when the agent
+// detaches after the click. Each answer the user gives is recorded in data/huddle/history/.
+//
 // Author: Jota Furtado. MIT license.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -16,6 +21,7 @@ import { theme, props, appHome, readTextFile, writeTextFile, watchFolder, checki
 import { Surface, buildAction, callFunction, evaluate, failedChecks, replyBody, safeUrl, RENDERER_FUNCTIONS } from "./model.js";
 import { Controls, prepare, renderSurface, invalidInputs, commentsOf, button, icon } from "./render.js";
 import { EXAMPLES } from "./examples/index.js";
+import { deliveryText, hasObscuredField, historyRecord } from "./answers.js";
 
 /** @typedef {import("./types").Entry} Entry */
 /** @typedef {import("./types").Host} Host */
@@ -36,7 +42,9 @@ import { EXAMPLES } from "./examples/index.js";
 /** @typedef {import("./types").SidebarBlock} SidebarBlock */
 /** @typedef {import("./types").StackStep} StackStep */
 /** @typedef {import("./types").RestoreSnapshot} RestoreSnapshot */
-/** @typedef {{ enabled: boolean; open: string; closePanel: boolean; commentChip: boolean }} PanelConfig */
+/** @typedef {{ enabled: boolean; open: string; closePanel: boolean; commentChip: boolean; history: boolean }} PanelConfig */
+/** @typedef {import("./answers.js").PanelAction} PanelAction */
+/** @typedef {{ path: string; at: number; message: OutgoingMessage; dataModel?: unknown }} OutboxFile */
 /** @typedef {SidebarBlock & { layout: string; userSized: (id: string) => boolean }} SidebarState */
 /**
  * A message from the panel to the agent in the outbox.
@@ -65,6 +73,10 @@ const PANEL_NAME = "Huddle";
 const TICK_MS = 600;
 const SIDEBAR_BEAT_MS = 5000;
 const COMFORTABLE_WIDTH = 440;
+/** A delivery turn held longer than this is a copy that died holding it. */
+const TURN_STALE_MS = 60000;
+/** A card marked sent whose reply vanished from the outbox this long ago was not delivered. */
+const REOPEN_AFTER_MS = 5000;
 
 export default class HuddlePanel extends View {
   /** @param {unknown} _props @param {AsyncCx} cx */
@@ -112,6 +124,10 @@ export default class HuddlePanel extends View {
     this.entries = new Map();
     /** @type {Set<string>} */
     this.notified = new Set();
+    /** Cards this copy is delivering now, so its own reload does not start a second delivery. @type {Set<string>} */
+    this.delivering = new Set();
+    /** When this copy first found each delivery turn taken. fs has no stat, so a stuck turn is timed here. @type {Map<string, number>} */
+    this.turns = new Map();
     this.controls = new Controls();
     /** @type {Host} */
     this.host = {
@@ -379,6 +395,7 @@ export default class HuddlePanel extends View {
       try {
         await this.deliverComments(notes);
         for (const e of notes) {
+          await this.recordHistory(e, { name: "herdr.comment", context: { comment: commentOf(e).trim() } }, Date.now());
           await fs.unlink(this.base + "/" + e.terminal + "/inbox/" + safe(e.surfaceId) + ".json").catch(() => {});
           e.status = "sent";
           e.sentAt = Date.now();
@@ -434,7 +451,7 @@ export default class HuddlePanel extends View {
     let raw = null;
     try { raw = JSON.parse((await readTextFile(this.data + "/config.json")) ?? "null"); } catch { raw = null; }
     const r = /** @type {Record<string, unknown>} */ (raw && typeof raw === "object" ? raw : {});
-    return { enabled: r.enabled !== false, open: typeof r.open === "string" ? r.open : "auto", closePanel: r.closePanel !== false, commentChip: r.commentChip !== false };
+    return { enabled: r.enabled !== false, open: typeof r.open === "string" ? r.open : "auto", closePanel: r.closePanel !== false, commentChip: r.commentChip !== false, history: r.history !== false };
   }
 
   /**
@@ -544,6 +561,8 @@ export default class HuddlePanel extends View {
   async reload(cx) {
     this.cxForCalls = cx;
     try { await this.reloadInner(); this.lastError = null; } catch (error) { this.lastError = String(error instanceof Error ? error.stack ?? error.message : error); }
+    // The envelope may have gained deliver after the last ingest, so look at the files again.
+    try { await this.reconcile(cx); } catch (error) { this.lastError = String(error instanceof Error ? error.stack ?? error.message : error); }
     cx.notify();
   }
 
@@ -625,6 +644,8 @@ export default class HuddlePanel extends View {
     entry.agent = envelope.agent ?? null;
     entry.source = envelope.source ?? "cli";
     entry.kind = envelope.kind === "info" || envelope.kind === "comment" ? envelope.kind : "ask";
+    entry.quick = Array.isArray(envelope.quick) ? envelope.quick : undefined;
+    entry.deliver = envelope.deliver === "terminal";
     const messages = Array.isArray(envelope.messages) ? envelope.messages : [];
     if (messages.length > entry.applied) {
       for (const message of messages.slice(entry.applied)) {
@@ -784,16 +805,177 @@ export default class HuddlePanel extends View {
     if (entry.example) return;
     const dir = this.base + "/" + entry.terminal + "/outbox";
     const body = replyBody(entry.surface, entry.surfaceId, entry.createdAt, message);
+    // The reply and the history record share the time, so a copy that fails to deliver can find the record.
+    const at = Date.now();
     cx.spawn(async (cx) => {
+      /** @type {string | null} */
+      let recorded = null;
       try {
         await fs.mkdir(dir, { recursive: true });
-        await writeTextFile(dir + "/" + safe(entry.surfaceId) + "." + Date.now() + ".json", body, null);
+        // Record before the reply is visible: whoever delivers it may need to take the record back.
+        if (closesCard) recorded = await this.recordHistory(entry, message.action, at);
+        await writeTextFile(dir + "/" + safe(entry.surfaceId) + "." + at + ".json", body, null);
       } catch (error) {
         if (closesCard) entry.status = "pending";
+        if (recorded) await fs.unlink(recorded).catch(() => {});
         entry.errors.push("Could not save the response: " + describe(error));
+        cx.notify();
+        return;
       }
       cx.notify();
+      // The agent may have detached already, in which case nobody else will pick the reply up.
+      if (closesCard) await this.reconcileEntry(entry, cx);
     });
+  }
+
+  /**
+   * Record the answer in data/huddle/history/<answeredAtMs>-<surfaceId>.json. Return the path,
+   * or null when history is off, the card leaves no record, or the write fails: history never
+   * blocks an answer. Only the copy that took the click calls it.
+   * @param {Entry} entry @param {PanelAction} action @param {number} at
+   * @returns {Promise<string | null>}
+   */
+  async recordHistory(entry, action, at) {
+    if (entry.example || checking()) return null;
+    try {
+      if (!(await this.readConfig()).history) return null;
+      const record = historyRecord({
+        surfaceId: entry.surfaceId, terminal: entry.terminal, agent: this.agentName(entry.terminal, entry.agent), title: entry.title ?? null,
+        kind: entry.kind === "comment" ? "comment" : "ask", source: entry.source ?? "cli", askedAt: entry.createdAt, answeredAt: at,
+        quick: entry.quick, redacted: hasObscuredField(entry.surface.components.values()),
+      }, action, entry.surface.dataModel);
+      if (!record) return null;
+      const dir = this.data + "/history";
+      await fs.mkdir(dir, { recursive: true });
+      const path = dir + "/" + at + "-" + safe(entry.surfaceId) + ".json";
+      await writeTextFile(path, JSON.stringify(record), null);
+      return path;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Deliver the answers of every closed card whose agent detached. Run after each reload.
+   * @param {AsyncCx} cx
+   */
+  async reconcile(cx) {
+    for (const entry of [...this.entries.values()]) {
+      if (entry.example || entry.kind !== "ask" || entry.status !== "sent" || entry.kept) continue;
+      await this.reconcileEntry(entry, cx);
+    }
+  }
+
+  /**
+   * One card: if its envelope says deliver and this generation has an action in the outbox, send the
+   * answer to the agent's terminal and clear the files. This copy takes the turn with mkdir so only one
+   * copy delivers; it then checks the files again, since another copy may have finished first.
+   * @param {Entry} entry @param {AsyncCx | Cx} cx
+   */
+  async reconcileEntry(entry, cx) {
+    if (entry.example || entry.kind !== "ask" || this.delivering.has(entry.key)) return;
+    this.delivering.add(entry.key);
+    try {
+      await this.deliverIfDetached(entry);
+    } catch (error) {
+      entry.errors.push("Could not deliver the answer: " + describe(error));
+    } finally {
+      this.delivering.delete(entry.key);
+      cx.notify();
+    }
+  }
+
+  /** @param {Entry} entry */
+  async deliverIfDetached(entry) {
+    const file = this.base + "/" + entry.terminal + "/inbox/" + safe(entry.surfaceId) + ".json";
+    const envelope = await this.readEnvelope(file);
+    if (!envelope || envelope.createdAt !== entry.createdAt || envelope.answeredAt !== undefined || (envelope.kind ?? "ask") !== "ask") return;
+    // Without deliver the agent still waits and its CLI takes the reply.
+    if (envelope.deliver !== "terminal") return;
+    const found = await this.outboxFiles(entry);
+    const first = found.find((f) => "action" in f.message);
+    if (!first) {
+      // Another copy failed to deliver and took the reply away: this card is still waiting for an answer.
+      if (entry.status === "sent" && Date.now() - (entry.sentAt ?? 0) > REOPEN_AFTER_MS) this.reopen(entry);
+      return;
+    }
+    const turn = this.base + "/" + entry.terminal + "/deliver-" + safe(entry.surfaceId) + "-" + entry.createdAt;
+    if (!(await this.takeTurn(turn))) return;
+    try {
+      // The copy that held the turn before us may have delivered and cleaned up while we waited.
+      const again = await this.readEnvelope(file);
+      const still = await readTextFile(first.path).catch(() => /** @type {string | null} */ (null));
+      if (!again || again.createdAt !== entry.createdAt || again.deliver !== "terminal" || !still) return;
+      const action = /** @type {ActionMessage} */ (first.message).action;
+      const text = deliveryText({ surfaceId: entry.surfaceId, title: again.title ?? null, quick: again.quick }, action, first.dataModel);
+      try {
+        await this.deliverText(entry.terminal, text);
+      } catch (error) {
+        // Take the reply back before the card reopens, or the next reload marks it sent again.
+        await fs.unlink(first.path).catch(() => {});
+        await fs.unlink(this.data + "/history/" + first.at + "-" + safe(entry.surfaceId) + ".json").catch(() => {});
+        this.reopen(entry);
+        entry.errors.push("Could not deliver the answer: " + describe(error));
+        return;
+      }
+      await fs.unlink(file).catch(() => {});
+      for (const f of found) await fs.unlink(f.path).catch(() => {});
+    } finally {
+      await fs.rmdir(turn).catch(() => {});
+      this.turns.delete(turn);
+    }
+  }
+
+  /** Put a card back to waiting for an answer. @param {Entry} entry */
+  reopen(entry) {
+    entry.status = "pending";
+    entry.sentAt = undefined;
+    entry.sentAs = undefined;
+  }
+
+  /**
+   * Take the delivery turn with mkdir, which fails when the folder exists. The mod's fs has no stat, so a
+   * turn that stays taken for a minute is timed in memory and removed: its copy died holding it.
+   * @param {string} turn @returns {Promise<boolean>}
+   */
+  async takeTurn(turn) {
+    try { await fs.mkdir(turn); this.turns.delete(turn); return true; } catch { /* Taken, or the folder cannot be made */ }
+    const since = this.turns.get(turn) ?? Date.now();
+    this.turns.set(turn, since);
+    if (Date.now() - since > TURN_STALE_MS) { await fs.rmdir(turn).catch(() => {}); this.turns.delete(turn); }
+    return false;
+  }
+
+  /** @param {string} file @returns {Promise<Envelope | null>} */
+  async readEnvelope(file) {
+    const text = await readTextFile(file).catch(() => /** @type {string | null} */ (null));
+    if (!text) return null;
+    try { const parsed = JSON.parse(text); return parsed && typeof parsed === "object" ? parsed : null; } catch { return null; }
+  }
+
+  /**
+   * The outbox files of this card's generation, oldest first. Files from earlier generations stay for the CLI to discard.
+   * @param {Entry} entry @returns {Promise<OutboxFile[]>}
+   */
+  async outboxFiles(entry) {
+    const dir = this.base + "/" + entry.terminal + "/outbox";
+    /** @type {string[]} */
+    let names = [];
+    try { names = await fs.readdir(dir); } catch { return []; }
+    const pattern = new RegExp("^" + safe(entry.surfaceId) + "\\.(\\d+)(-[a-z0-9]+)?\\.json$");
+    /** @type {OutboxFile[]} */
+    const out = [];
+    for (const name of names) {
+      const match = pattern.exec(name);
+      if (!match) continue;
+      const text = await readTextFile(dir + "/" + name).catch(() => /** @type {string | null} */ (null));
+      /** @type {{ createdAt?: number; message?: OutgoingMessage; dataModel?: unknown } | null} */
+      let reply = null;
+      try { reply = text ? JSON.parse(text) : null; } catch { reply = null; }
+      if (!reply?.message || reply.createdAt !== entry.createdAt) continue;
+      out.push({ path: dir + "/" + name, at: Number(match[1]), message: reply.message, dataModel: reply.dataModel });
+    }
+    return out.sort((a, b) => a.at - b.at);
   }
 
   /**
@@ -825,7 +1007,10 @@ export default class HuddlePanel extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (name === "herdr.comment") await this.deliverComment(entry, String(message.action.context?.comment ?? ""));
+        if (name === "herdr.comment") {
+          await this.deliverComment(entry, String(message.action.context?.comment ?? ""));
+          await this.recordHistory(entry, message.action, Date.now());
+        }
         await fs.unlink(file).catch(() => {});
         entry.status = "sent";
         entry.sentAt = Date.now();
@@ -1034,6 +1219,6 @@ function sentLabel(entry) {
   if (entry.kind === "comment") return entry.sentAs === "herdr.comment" ? "Comment sent to the agent." : "Comment discarded.";
   if (entry.sentAs === "herdr.dismiss") return "Question dismissed.";
   if (entry.sentAs === "herdr.answerInTerminal") return "Answer it in the terminal.";
-  return "Answer sent. The agent will continue.";
+  return entry.deliver ? "Answer sent to the agent's terminal." : "Answer sent. The agent will continue.";
 }
 

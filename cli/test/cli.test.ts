@@ -1,6 +1,6 @@
 // Run the CLI as agents do, with a fake hc on PATH, to cover the terminal check and the manual.
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -347,5 +347,165 @@ describe("mcp", () => {
     const [response] = await mcp([{ name: "huddle_ask", arguments: { surface: { components: [{ id: "root", component: "Text", text: "hi" }] }, timeoutSeconds: 0.3 } }], terminal);
     expect(json(textOf(response)).status).toBe("pending");
     expect(envelopeOf(terminal).quick).toBeUndefined();
+  });
+});
+
+describe("ask --async and detach", () => {
+  test("ask --async writes the card with deliver and returns at once", async () => {
+    const started = Date.now();
+    const result = await cli(["ask", "-q", "Which database?", "-o", "MySQL", "-o", "Postgres", "--async"], "t-live-async", PATH);
+    expect(result.code).toBe(0);
+    expect(Date.now() - started).toBeLessThan(5000);
+    const out = json(result.out);
+    expect(out.status).toBe("asked");
+    expect(out.surfaceId).toBe(envelopeOf("t-live-async").surfaceId);
+    expect(String(out.hint)).toContain("[Huddle]");
+    expect(String(out.hint)).toContain("End your turn");
+    const env = envelopeOf("t-live-async");
+    expect(env.deliver).toBe("terminal");
+    expect(env.kind).toBe("ask");
+    expect(env.quick).toBeDefined();
+  });
+
+  test("--async works with a custom surface and with a surface read from stdin", async () => {
+    const result = await cli(["ask", "--async", "--title", "T"], "t-live-async-surface", PATH, surface);
+    expect(json(result.out).status).toBe("asked");
+    expect(envelopeOf("t-live-async-surface").deliver).toBe("terminal");
+  });
+
+  test("--async is for ask only, and --timeout is still checked", async () => {
+    const show = await cli(["show", "--async"], "t-live-async-bad", PATH, surface);
+    expect(show.code).toBe(2);
+    expect((json(show.out).problems as string[]).join("")).toContain("--async works only with ask");
+    const timeout = await cli(["ask", "--async", "--timeout", "0"], "t-live-async-bad", PATH, surface);
+    expect(timeout.code).toBe(2);
+    expect(existsSync(inbox("t-live-async-bad"))).toBe(false);
+  });
+
+  test("a wait on an async question returns detached without consuming the answer", async () => {
+    const terminal = "t-live-async-wait";
+    const asked = json((await cli(["ask", "--async"], terminal, PATH, surface)).out);
+    reply(terminal, { name: "go" });
+    const waited = await cli(["wait", String(asked.surfaceId), "--timeout", "5"], terminal, PATH);
+    expect(json(waited.out).status).toBe("detached");
+    expect(readdirSync(join(home, "data", "huddle", "terminals", terminal, "outbox")).length).toBe(1);
+  });
+
+  test("detach after a pending ask puts the question in the mod's hands", async () => {
+    const terminal = "t-live-detach";
+    const pending = json((await cli(["ask", "--timeout", "0.3"], terminal, PATH, surface)).out);
+    expect(pending.status).toBe("pending");
+    expect(String(pending.hint)).toContain("herdr-huddle detach " + String(pending.surfaceId));
+    const result = await cli(["detach", String(pending.surfaceId)], terminal, PATH);
+    expect(result.code).toBe(0);
+    expect(json(result.out).status).toBe("detached");
+    expect(envelopeOf(terminal).deliver).toBe("terminal");
+  });
+
+  test("detach with the answer already in the outbox returns what wait would", async () => {
+    const terminal = "t-live-detach-answered";
+    const pending = json((await cli(["ask", "-q", "Which?", "-o", "A", "-o", "B", "--timeout", "0.3"], terminal, PATH)).out);
+    reply(terminal, { name: "choose", context: { question: 0, label: "B" } });
+    const result = await cli(["detach", String(pending.surfaceId)], terminal, PATH);
+    expect(json(result.out)).toEqual({ status: "answered", surfaceId: pending.surfaceId, answers: { "Which?": "B" } });
+    expect(readdirSync(inbox(terminal)).filter((f) => f.endsWith(".json"))).toEqual([]);
+  });
+
+  test("detach needs a surfaceId and says closed for one that is gone", async () => {
+    const missing = await cli(["detach"], "t-live", PATH);
+    expect(missing.code).toBe(2);
+    expect(json((await cli(["detach", "nope"], "t-live", PATH)).out)).toEqual({ status: "closed", surfaceId: "nope" });
+  });
+
+  test("the help lists them", async () => {
+    const help = (await cli(["help"], null, "/usr/bin:/bin")).out;
+    for (const part of ["ask ... --async", "detach <surfaceId>", "asked (ask --async)", "[Huddle]", "history [--limit N] [--all]", "gc [--dry-run]"]) expect(help).toContain(part);
+  });
+});
+
+describe("mcp async", () => {
+  async function mcp(calls: { name: string; arguments: Record<string, unknown> }[], terminal: string): Promise<string[]> {
+    const lines = calls.map((params, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params }));
+    const result = await cli(["mcp"], terminal, PATH, lines.join("\n") + "\n");
+    return result.out.trim().split("\n").map((l) => json(l)).sort((a, b) => Number(a.id) - Number(b.id)).map((r) => ((r.result as { content: { text: string }[] }).content[0]?.text ?? ""));
+  }
+
+  test("huddle_ask with async returns asked and huddle_detach hands over a pending question", async () => {
+    const terminal = "t-live-mcp-async";
+    const [asked] = await mcp([{ name: "huddle_ask", arguments: { questions: [{ question: "Which?", options: ["A", "B"] }], async: true } }], terminal);
+    expect(json(asked as string).status).toBe("asked");
+    expect(envelopeOf(terminal).deliver).toBe("terminal");
+    const other = "t-live-mcp-detach";
+    const [pending] = await mcp([{ name: "huddle_ask", arguments: { questions: [{ question: "Which?", options: ["A", "B"] }], timeoutSeconds: 0.3 } }], other);
+    expect(json(pending as string).status).toBe("pending");
+    const [detached] = await mcp([{ name: "huddle_detach", arguments: { surfaceId: String(envelopeOf(other).surfaceId) } }], other);
+    expect(json(detached as string).status).toBe("detached");
+    expect(envelopeOf(other).deliver).toBe("terminal");
+  });
+
+  test("the tools list has huddle_detach and the async flag", async () => {
+    const result = await cli(["mcp"], "t-live", PATH, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n");
+    const tools = ((json(result.out).result as { tools: { name: string; inputSchema: { properties: Record<string, unknown> } }[] }).tools);
+    expect(tools.map((t) => t.name)).toContain("huddle_detach");
+    expect(tools.find((t) => t.name === "huddle_ask")?.inputSchema.properties.async).toBeDefined();
+  });
+});
+
+describe("history and gc commands", () => {
+  const appHome = mkdtempSync(join(tmpdir(), "huddle-cli-data-"));
+  const data = join(appHome, "data", "huddle");
+  mkdirSync(join(data, "history"), { recursive: true });
+  const record = (at: number, terminal: string, surfaceId: string) => writeFileSync(join(data, "history", at + "-" + surfaceId + ".json"), JSON.stringify({ v: 1, surfaceId, terminal, answeredAt: at, outcome: "dismissed" }));
+  for (let i = 1; i <= 25; i++) record(Date.now() - 1000 * (30 - i), i % 2 ? "t-live" : "t-other", "s" + i);
+  afterAll(() => rmSync(appHome, { recursive: true, force: true }));
+
+  test("history lists this terminal's records, 20 by default, newest first", async () => {
+    const result = await cli(["history"], "t-live", PATH, "", appHome);
+    expect(result.code).toBe(0);
+    const records = json(result.out).records as { surfaceId: string; terminal: string }[];
+    expect(records.length).toBe(13);
+    expect(records.every((r) => r.terminal === "t-live")).toBe(true);
+    expect(records[0]?.surfaceId).toBe("s25");
+  });
+
+  test("--all lists every terminal and --limit caps it", async () => {
+    const all = json((await cli(["history", "--all"], "t-live", PATH, "", appHome)).out).records as unknown[];
+    expect(all.length).toBe(20);
+    const two = json((await cli(["history", "--all", "--limit", "2"], "t-live", PATH, "", appHome)).out).records as { surfaceId: string }[];
+    expect(two.map((r) => r.surfaceId)).toEqual(["s25", "s24"]);
+  });
+
+  test("outside Herdr the history shows every terminal", async () => {
+    const records = json((await cli(["history", "--limit", "30"], null, "/usr/bin:/bin", "", appHome)).out).records as unknown[];
+    expect(records.length).toBe(25);
+  });
+
+  test("--limit must be a positive whole number", async () => {
+    for (const value of ["0", "-1", "abc", "1.5", ""]) {
+      const result = await cli(["history", "--limit", value], "t-live", PATH, "", appHome);
+      expect(result.code).toBe(2);
+      expect(json(result.out).status).toBe("invalid");
+    }
+    expect((await cli(["history", "--limit"], "t-live", PATH, "", appHome)).code).toBe(2);
+  });
+
+  test("gc --dry-run reports what would go and removes nothing; the current terminal stays", async () => {
+    const old = join(data, "terminals", "t-abandoned");
+    mkdirSync(join(old, "inbox"), { recursive: true });
+    writeFileSync(join(old, "inbox", "s1.json"), "{}");
+    const mine = join(data, "terminals", "t-live");
+    mkdirSync(join(mine, "inbox"), { recursive: true });
+    writeFileSync(join(mine, "inbox", "s1.json"), "{}");
+    const longAgo = new Date(Date.now() - 20 * 86_400_000);
+    // The terminal folder's own time counts as activity too, so each folder ages with its file.
+    for (const path of [join(old, "inbox", "s1.json"), join(old, "inbox"), old, join(mine, "inbox", "s1.json"), join(mine, "inbox"), mine]) utimesSync(path, longAgo, longAgo);
+    const dry = await cli(["gc", "--dry-run"], "t-live", PATH, "", appHome);
+    expect(dry.code).toBe(0);
+    expect(json(dry.out)).toEqual({ status: "cleaned", dryRun: true, removed: { terminals: ["t-abandoned"], ledgers: 0, history: 0 } });
+    expect(existsSync(old)).toBe(true);
+    const real = await cli(["gc"], "t-live", PATH, "", appHome);
+    expect(json(real.out)).toEqual({ status: "cleaned", dryRun: false, removed: { terminals: ["t-abandoned"], ledgers: 0, history: 0 } });
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(mine)).toBe(true);
   });
 });

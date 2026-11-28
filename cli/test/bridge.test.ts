@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -7,7 +7,7 @@ const home = mkdtempSync(join(tmpdir(), "huddle-test-"));
 process.env.HERDR_APP_HOME = home;
 mkdirSync(join(home, "data", "huddle"), { recursive: true });
 writeFileSync(join(home, "data", "huddle", "config.json"), JSON.stringify({ open: "none" }));
-const { render, wait, close, pendingCount, commentsFrom } = await import("../src/bridge.ts");
+const { render, wait, detach, close, pendingCount, commentsFrom } = await import("../src/bridge.ts");
 const { normalize, validateSurface, HERDR_CATALOG_ID } = await import("../src/validate.ts");
 const { panelReady } = await import("../src/herdr.ts");
 
@@ -201,5 +201,153 @@ describe("herdr catalog", () => {
   test("Table in the basic catalog prompts the agent to use the herdr catalog", () => {
     const messages = [{ version: "1.0" as const, createSurface: { surfaceId: "h", catalogId: "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json", components: [{ id: "root", component: "Table", columns: [], rows: [] }] } }];
     expect(validateSurface(messages).join(" ")).toContain("herdr catalog");
+  });
+});
+
+const envelopeFile = (id: string) => JSON.parse(readFileSync(join(inbox, id + ".json"), "utf8")) as Record<string, unknown>;
+const outboxFiles = (id: string) => (existsSync(outbox) ? readdirSync(outbox).filter((f) => f.startsWith(id + ".")) : []);
+
+describe("detached questions", () => {
+  test("a question asked to be delivered carries deliver, through updates, and a restart drops it", async () => {
+    await render(surface("e1"), { ...opts, deliver: true });
+    expect(envelopeFile("e1").deliver).toBe("terminal");
+    await render([{ version: "1.0", updateDataModel: { surfaceId: "e1", path: "/n", value: 1 } }], opts);
+    expect(envelopeFile("e1").deliver).toBe("terminal");
+    await render(surface("e1"), opts);
+    expect("deliver" in envelopeFile("e1")).toBe(false);
+    await close(T, "e1");
+  });
+
+  test("an info card never gets deliver", async () => {
+    await render(surface("e2"), { ...opts, kind: "info" as const, deliver: true });
+    expect("deliver" in envelopeFile("e2")).toBe(false);
+    await close(T, "e2");
+  });
+
+  test("wait on a detached surface returns detached at once and leaves the answer for the mod", async () => {
+    await render(surface("e3"), { ...opts, deliver: true });
+    replyWith("e3", { name: "go" });
+    const started = Date.now();
+    const r = await wait(T, "e3", 5000, false);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(r.status).toBe("detached");
+    if (r.status === "detached") expect(r.hint).toContain("[Huddle]");
+    expect(outboxFiles("e3").length).toBe(1);
+    expect(readdirSync(inbox)).toContain("e3.json");
+    await close(T, "e3");
+  });
+
+  test("detach on a surface nobody answered writes deliver and returns detached", async () => {
+    await render(surface("e4"), opts);
+    const r = await detach(T, "e4");
+    expect(r.status).toBe("detached");
+    expect(envelopeFile("e4").deliver).toBe("terminal");
+    expect((await detach(T, "e4")).status).toBe("detached");
+    await close(T, "e4");
+  });
+
+  test("an answer clicked before detach comes back as wait would return it, and nothing is delivered", async () => {
+    await render(surface("e5"), opts);
+    replyWith("e5", { name: "go", context: { a: 1 } }, { m: 1 });
+    expect(await detach(T, "e5")).toEqual({ status: "answered", surfaceId: "e5", action: { name: "go", context: { a: 1 } }, dataModel: { m: 1 } });
+    expect(readdirSync(inbox)).not.toContain("e5.json");
+    expect(outboxFiles("e5")).toEqual([]);
+  });
+
+  test("a dismissal and a quick answer clicked before detach come back as wait would return them", async () => {
+    await render(surface("e6"), opts);
+    replyWith("e6", { name: "herdr.dismiss" });
+    expect((await detach(T, "e6")).status).toBe("dismissed");
+    await render(surface("e7"), { ...opts, quick: [{ question: "Which?", options: [{ label: "A" }, { label: "B" }] }] });
+    replyWith("e7", { name: "choose", context: { question: 0, label: "B" } }, {});
+    expect(await detach(T, "e7")).toEqual({ status: "answered", surfaceId: "e7", answers: { "Which?": "B" } });
+  });
+
+  test("an answer from an earlier generation does not count", async () => {
+    await render(surface("e8"), opts);
+    replyWith("e8", { name: "old" });
+    const file = join(outbox, outboxFiles("e8")[0] as string);
+    const stale = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    writeFileSync(file, JSON.stringify({ ...stale, createdAt: 1 }));
+    expect((await detach(T, "e8")).status).toBe("detached");
+    await close(T, "e8");
+  });
+
+  test("detach on a missing surface says closed, and refuses a card that is not a question", async () => {
+    expect(await detach(T, "nope")).toEqual({ status: "closed", surfaceId: "nope" });
+    await render(surface("e9"), { ...opts, kind: "info" as const });
+    await expect(detach(T, "e9")).rejects.toThrow("not a question");
+    expect("deliver" in envelopeFile("e9")).toBe(false);
+    await close(T, "e9");
+  });
+
+  test("a function request clicked before detach comes back as a call and the surface stays open", async () => {
+    await render(surface("e10"), opts);
+    writeFileSync(join(outbox, "e10." + Date.now() + ".json"), JSON.stringify({ surfaceId: "e10", createdAt: createdAt("e10"), message: { version: "1.0", callAgentFunction: { surfaceId: "e10", functionCallId: "c1", callFunction: { "@call": "x" } } } }));
+    expect((await detach(T, "e10")).status).toBe("call");
+    expect("deliver" in envelopeFile("e10")).toBe(false);
+    await close(T, "e10");
+  });
+
+  test("the pending hint names detach", async () => {
+    await render(surface("e11"), opts);
+    const r = await wait(T, "e11", 300, false);
+    expect(r.status === "pending" && r.hint).toContain("herdr-huddle detach e11");
+    await close(T, "e11");
+  });
+
+  test("an answer clicked while detach runs is never lost: it is returned here or left for the mod", async () => {
+    // Race the click against detach many times. Each answer ends up in exactly one place.
+    for (let i = 0; i < 20; i++) {
+      const id = "r" + i;
+      await render(surface(id), opts);
+      const at = createdAt(id);
+      const click = (async () => { await Bun.sleep(i % 4); mkdirSync(outbox, { recursive: true }); writeFileSync(join(outbox, id + "." + Date.now() + ".json"), JSON.stringify({ surfaceId: id, createdAt: at, message: { version: "1.0", action: { name: "go", surfaceId: id, sourceComponentId: "b", timestamp: "x", context: {} } } })); })();
+      const r = await detach(T, id);
+      await click;
+      if (r.status === "answered") expect(outboxFiles(id)).toEqual([]);
+      else {
+        expect(r.status).toBe("detached");
+        expect(envelopeFile(id).deliver).toBe("terminal");
+        expect(outboxFiles(id).length).toBe(1);
+      }
+      await close(T, id);
+    }
+  });
+});
+
+describe("automatic cleanup", () => {
+  const stamp = join(home, "data", "huddle", ".gc-at");
+
+  test("render stamps the time and cleans abandoned terminals at most once an hour, never its own", async () => {
+    rmSync(stamp, { force: true });
+    const abandoned = join(home, "data", "huddle", "terminals", "t-abandoned", "inbox");
+    mkdirSync(abandoned, { recursive: true });
+    writeFileSync(join(abandoned, "x.json"), "{}");
+    const longAgo = new Date(Date.now() - 20 * 86_400_000);
+    // The terminal folder's own time counts as activity too, so it ages with the file.
+    for (const path of [join(abandoned, "x.json"), abandoned, join(abandoned, "..")]) utimesSync(path, longAgo, longAgo);
+    await render(surface("gc1"), opts);
+    expect(existsSync(stamp)).toBe(true);
+    expect(existsSync(join(home, "data", "huddle", "terminals", "t-abandoned"))).toBe(false);
+    expect(existsSync(inbox)).toBe(true);
+    const first = readFileSync(stamp, "utf8");
+    mkdirSync(abandoned, { recursive: true });
+    writeFileSync(join(abandoned, "x.json"), "{}");
+    for (const path of [join(abandoned, "x.json"), abandoned, join(abandoned, "..")]) utimesSync(path, longAgo, longAgo);
+    await render(surface("gc2"), opts);
+    expect(readFileSync(stamp, "utf8")).toBe(first);
+    expect(existsSync(join(home, "data", "huddle", "terminals", "t-abandoned"))).toBe(true);
+    await close(T, "gc1");
+    await close(T, "gc2");
+  });
+
+  test("a render still works when the cleanup cannot run", async () => {
+    rmSync(stamp, { force: true });
+    mkdirSync(stamp);
+    await render(surface("gc3"), opts);
+    expect(readdirSync(inbox)).toContain("gc3.json");
+    await close(T, "gc3");
+    rmSync(stamp, { recursive: true, force: true });
   });
 });

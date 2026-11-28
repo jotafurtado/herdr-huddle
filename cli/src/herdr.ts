@@ -11,6 +11,7 @@ export const dataDir = (): string => join(appHome(), "data", "huddle");
 export const terminalDir = (terminal: string): string => join(dataDir(), "terminals", terminal);
 export const inboxDir = (terminal: string): string => join(terminalDir(terminal), "inbox");
 export const outboxDir = (terminal: string): string => join(terminalDir(terminal), "outbox");
+export const historyDir = (): string => join(dataDir(), "history");
 
 /** The agent's terminal. Herdr exports HC_TERMINAL_ID in each terminal it opens. */
 export function currentTerminal(): string | null {
